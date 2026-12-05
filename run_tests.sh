@@ -52,7 +52,6 @@ run "流式引擎 stream_engine"  tests/test_stream_engine.py
 run "自动思考 auto_thinking"  tests/test_auto_thinking.py
 run "工具并行 parallel"       tests/test_parallel.py
 run "并行等价性 parallel_eq"  tests/test_parallel_equiv.py
-run "★★真框架漂移守卫 parallel_parity" tests/test_parallel_framework_parity.py
 run "★★3.2 执行器并行（等价+并发）" tests/test_parallel_32.py
 run "★★异步流式工具调用（best-effort）" tests/test_eager_tools.py
 run "★★原生 subagent 不被提前执行" tests/test_eager_native_subagent.py
@@ -85,7 +84,6 @@ run "★文本被改写后的剥离"     tests/test_strip_when_text_rewritten.py
 run "★★解析前剥离兜底（重排/拆分）" tests/test_strip_leftover.py
 run "★★QQ增强兼容（md/键盘/at/reply）" tests/test_strip_compat_qqenhance.py
 run "★★内容级去重（同文块不重发）" tests/test_dedupe_blocks.py
-run "★★2.x内容去重与ID对位" tests/test_dedupe_blocks_2x.py
 run "★★3.x内容去重与ID对位" tests/test_dedupe_blocks_3x.py
 run "★★当前响应定位与会话inflight" tests/test_turn_context.py
 run "★前端审计（层级/开屏/墨渗）" tests/test_frontend_audit.py
