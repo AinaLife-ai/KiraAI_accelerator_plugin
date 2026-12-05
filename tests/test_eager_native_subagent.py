@@ -80,8 +80,10 @@ class Tool(BaseTool):
 class FakeLLM:
     model = types.SimpleNamespace(provider_name="test", model_name="native-subagent")
 
-    def __init__(self):
+    def __init__(self, tool):
+        self.tool = tool
         self.calls = 0
+        self.tool_calls_before_final = 0
 
     async def chat_stream(self, request, **kwargs):
         self.calls += 1
@@ -93,6 +95,7 @@ class FakeLLM:
                 "function": {"name": "read_a", "arguments": "{}"},
             }])
             await asyncio.sleep(0.05)
+            self.tool_calls_before_final = self.tool.calls
             yield LLMStreamChunk(is_final=True, finish_reason="tool_calls")
         else:
             yield LLMStreamChunk(delta_text="done", is_final=True)
@@ -121,16 +124,16 @@ async def main():
     plugin.kira_config = FakeConfig()
     plugin.patches = patches.PatchRegistry()
     plugin._eager_enabled = True
-    plugin._eager_pause_on_hooks = False
     plugin._install_parallel_tools()
+    plugin._install_eager_subagent_hooks()
     try:
         runner = eager.EagerToolRunner(
             plugin,
             parallel_tools.ToolGate(enabled=True, use_default_blacklist=False),
             max_parallel=0,
-            pause_on_hooks=False,
+            preflight_hooks=True,
         )
-        fake = FakeLLM()
+        fake = FakeLLM(tool)
         proxy = stream_engine.LLMClientProxy(
             fake, lambda request: stream_engine.StreamEngine(eager_runner=runner))
 
@@ -162,8 +165,10 @@ async def main():
             steps.append(step)
         check("模型两步", fake.calls == 2, f"calls={fake.calls}")
         check("工具只执行一次", tool.calls == 1, f"calls={tool.calls}")
-        check("没有 eager 标记", all(
-            not hasattr(s.llm_response, "_accel_eager") for s in steps if s.llm_response
+        check("工具在子代理流结束前已启动", fake.tool_calls_before_final == 1,
+              f"before_final={fake.tool_calls_before_final}")
+        check("subagent 有 eager 标记", any(
+            hasattr(s.llm_response, "_accel_eager") for s in steps if s.llm_response
         ))
         check("最终 step 正常", bool(steps) and steps[-1].is_final)
     finally:

@@ -68,12 +68,11 @@ class FakeConfig:
 
 
 class Plugin:
-    def __init__(self, *, timeout=1.0, max_calls=5, pause=True):
+    def __init__(self, *, timeout=1.0, max_calls=5):
         self._stats = {}
         self._eager_tasks = set()
         self._tool_gate = parallel_tools.ToolGate(enabled=False)
         self.kira_config = FakeConfig(timeout=timeout, max_calls=max_calls)
-        self._eager_pause_on_hooks = pause
 
 
 class Tool(BaseTool):
@@ -157,7 +156,7 @@ async def case_two_tools():
     event = Event()
     req = Request(ts, event)
     plugin = Plugin()
-    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, pause_on_hooks=False)
+    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     check("prepare 成功", turn is not None)
     turn.feed(frag(0, "call_a", "read_a", '{"v": "A"}'))
@@ -192,7 +191,7 @@ async def case_removed_call():
     ts = ToolSet(tools=[a, b, c])
     req = Request(ts, Event())
     plugin = Plugin()
-    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, pause_on_hooks=False)
+    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     turn.feed(frag(0, "call_a", "read_a", '{"v": "A"}'))
     turn.feed(frag(1, "call_b", "read_b", '{"v": "B"}'))
@@ -215,7 +214,7 @@ async def case_changed_args():
     ts = ToolSet(tools=[a, b, c])
     req = Request(ts, Event())
     plugin = Plugin()
-    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, pause_on_hooks=False)
+    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     turn.feed(frag(0, "call_a", "read_a", '{"v": "old"}'))
     await asyncio.sleep(0.05)
@@ -236,7 +235,7 @@ async def case_empty_args():
     a, b, c = make_tools()
     ts = ToolSet(tools=[a, b, c])
     req = Request(ts, Event())
-    runner = eager.EagerToolRunner(Plugin(), gate(), max_parallel=0, pause_on_hooks=False)
+    runner = eager.EagerToolRunner(Plugin(), gate(), max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     turn.feed(frag(0, "call_a", "read_a", ""))
     await asyncio.sleep(0.03)
@@ -253,7 +252,7 @@ async def case_invalid_args():
     a, b, c = make_tools()
     ts = ToolSet(tools=[a, b, c])
     req = Request(ts, Event())
-    runner = eager.EagerToolRunner(Plugin(), gate(), max_parallel=0, pause_on_hooks=False)
+    runner = eager.EagerToolRunner(Plugin(), gate(), max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     turn.feed(frag(0, "call_a", "read_a", "{bad json"))
     turn.finalize()
@@ -271,7 +270,7 @@ async def case_filters():
     ts = ToolSet(tools=[a, b, c])
     req = Request(ts, Event())
     runner = eager.EagerToolRunner(
-        Plugin(), gate(whitelist=["read_a"]), max_parallel=0, pause_on_hooks=False)
+        Plugin(), gate(whitelist=["read_a"]), max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     turn.feed(frag(0, "call_a", "read_a", "{}"))
     turn.feed(frag(1, "call_b", "read_b", "{}"))
@@ -284,7 +283,7 @@ async def case_filters():
     ts2 = ToolSet(tools=[a2, b2])
     req2 = Request(ts2, Event())
     runner2 = eager.EagerToolRunner(
-        Plugin(), gate(blacklist=["read_b"]), max_parallel=0, pause_on_hooks=False)
+        Plugin(), gate(blacklist=["read_b"]), max_parallel=0, preflight_hooks=False)
     turn2 = runner2.prepare(req2)
     turn2.feed(frag(0, "call_a", "read_a", "{}"))
     turn2.feed(frag(1, "call_b", "read_b", "{}"))
@@ -297,7 +296,7 @@ async def case_filters():
     ts3 = ToolSet(tools=[a3, b3])
     req3 = Request(ts3, Event())
     runner3 = eager.EagerToolRunner(
-        Plugin(), gate(blacklist=["read"], match_exact=True), max_parallel=0, pause_on_hooks=False)
+        Plugin(), gate(blacklist=["read"], match_exact=True), max_parallel=0, preflight_hooks=False)
     turn3 = runner3.prepare(req3)
     turn3.feed(frag(0, "call_a", "read_alpha", "{}"))
     await asyncio.sleep(0.03)
@@ -306,26 +305,48 @@ async def case_filters():
 
 
 async def case_approval_gate():
-    print("\n7) 审批钩子检测：有 ON_TOOL_CALL 就不提前")
-    a, b, c = make_tools()
-    ts = ToolSet(tools=[a, b, c])
-    req = Request(ts, Event())
-    old = eager._has_tool_call_handlers
-    eager._has_tool_call_handlers = lambda: True
+    print("\n7) ON_TOOL_CALL 先跑：拒绝/参数守卫不会被绕过")
+    from core.plugin.handlers import EventHandler, EventType, event_handler_reg
+
+    async def deny(ctx):
+        ctx.set_result("DENIED")
+
+    handler = EventHandler(EventType.ON_TOOL_CALL, 0, deny)
+    event_handler_reg.register(handler)
     try:
-        runner = eager.EagerToolRunner(Plugin(pause=True), gate(), max_parallel=0, pause_on_hooks=True)
+        a, b, c = make_tools()
+        ts = ToolSet(tools=[a, b, c])
+        plugin = Plugin()
+        req = Request(ts, Event())
+        runner = eager.EagerToolRunner(
+            plugin, gate(), max_parallel=0, preflight_hooks=True)
         turn = runner.prepare(req)
-        check("prepare 直接放弃", turn is None)
-        runner2 = eager.EagerToolRunner(Plugin(pause=False), gate(), max_parallel=0, pause_on_hooks=False)
-        turn2 = runner2.prepare(req)
-        check("关闭安全阀后仍可准备", turn2 is not None)
-        if turn2 is not None:
-            turn2.feed(frag(0, "call_a", "read_a", "{}"))
-            await asyncio.sleep(0.03)
-            check("关闭安全阀后允许提前", a.calls == 1)
-            turn2.finalize()
+        check("有钩子时仍可准备（不是直接放弃）", turn is not None)
+        turn.feed(frag(0, "call_a", "read_a", "{}"))
+        await asyncio.sleep(0.03)
+        check("钩子拒绝 ⇒ 工具没有执行", a.calls == 0, f"calls={a.calls}")
+        turn.finalize()
+        resp = LLMResponse("")
+        resp.tool_calls = [{"id": "call_a", "type": "function",
+                            "function": {"name": "read_a", "arguments": "{}"}}]
+        turn.attach(resp)
+        await run_merge(plugin, resp, [a, b, c])
+        check("钩子结果被写回", resp.tool_results and resp.tool_results[0]["content"] == "DENIED")
+
+        # 关闭预检时：钩子不跑，工具直接执行（best-effort 高级选项）
+        a2, b2, c2 = make_tools()
+        ts2 = ToolSet(tools=[a2, b2, c2])
+        plugin2 = Plugin()
+        req2 = Request(ts2, Event())
+        runner2 = eager.EagerToolRunner(
+            plugin2, gate(), max_parallel=0, preflight_hooks=False)
+        turn2 = runner2.prepare(req2)
+        turn2.feed(frag(0, "call_a", "read_a", "{}"))
+        await asyncio.sleep(0.03)
+        check("关闭预检后允许直接执行", a2.calls == 1, f"calls={a2.calls}")
+        turn2.finalize()
     finally:
-        eager._has_tool_call_handlers = old
+        event_handler_reg.del_handler(handler)
 
 
 async def case_timeout():
@@ -340,7 +361,7 @@ async def case_timeout():
     req = Request(ts, Event())
     plugin = Plugin(timeout=0.03)
     runner = eager.EagerToolRunner(plugin, gate(),
-                                   max_parallel=0, pause_on_hooks=False)
+                                   max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     turn.feed(frag(0, "call_a", "read_a", "{}"))
     turn.finalize()
@@ -360,8 +381,8 @@ async def case_stream_engine():
     ts = ToolSet(tools=[a, b, c])
     event = Event()
     req = Request(ts, event)
-    plugin = Plugin(pause=False)
-    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, pause_on_hooks=False)
+    plugin = Plugin()
+    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, preflight_hooks=False)
     engine = _env.load("stream_engine").StreamEngine(eager_runner=runner)
 
     class Client:
@@ -392,11 +413,11 @@ async def case_wrapper_install():
     plugin.kira_config = FakeConfig()
     plugin.patches = patches.PatchRegistry()
     plugin._eager_enabled = True
-    plugin._eager_pause_on_hooks = False
+    plugin._eager_preflight_hooks = False
     plugin._install_parallel_tools()
     try:
         req = Request(ts, Event())
-        runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, pause_on_hooks=False)
+        runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, preflight_hooks=False)
         turn = runner.prepare(req)
         turn.feed(frag(0, "call_a", "read_a", '{"v": "A"}'))
         turn.finalize()
@@ -453,6 +474,7 @@ async def case_initialize_install():
         names = [h.name for h in getattr(plugin.patches, "_handles", [])]
         check("eager 开启时安装了 parallel_tools 执行器补丁", "parallel_tools" in names, str(names))
         check("eager 配置被读取", plugin._eager_enabled is True)
+        check("原生 subagent 上下文钩子已安装", "eager_subagent_hooks" in names, str(names))
     finally:
         await plugin.terminate()
 
@@ -503,10 +525,10 @@ async def case_agent_executor_e2e():
     plugin.kira_config = FakeConfig()
     plugin.patches = patches.PatchRegistry()
     plugin._eager_enabled = True
-    plugin._eager_pause_on_hooks = False
+    plugin._eager_preflight_hooks = False
     plugin._install_parallel_tools()
     try:
-        runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, pause_on_hooks=False)
+        runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, preflight_hooks=False)
         engine_mod = _env.load("stream_engine")
         proxy = engine_mod.LLMClientProxy(
             fake, lambda request: engine_mod.StreamEngine(eager_runner=runner))
@@ -544,23 +566,23 @@ async def _done(value):
 
 
 async def case_subagent_request():
-    print("\n13) 原生 subagent 请求（没有 _accel_ctx）不提前")
+    print("\n13) 没有主链路/子代理上下文的请求不提前")
     a, b, c = make_tools()
     ts = ToolSet(tools=[a, b, c])
     req = Request(ts, Event())
     # 模拟 subagent：只有 _accel_event，没有主链路的 _accel_ctx
     del req.__dict__["_accel_ctx"]
     req.__dict__["_accel_event"] = Event()
-    runner = eager.EagerToolRunner(Plugin(pause=False), gate(),
-                                   max_parallel=0, pause_on_hooks=False)
-    check("没有主链路上下文 ⇒ 不准备", runner.prepare(req) is None)
+    runner = eager.EagerToolRunner(Plugin(), gate(),
+                                   max_parallel=0, preflight_hooks=False)
+    check("没有主链路/子代理上下文 ⇒ 不准备", runner.prepare(req) is None)
 
 
 async def case_tool_call_args():
     print("\n16) on_tool_call 改写参数：eager 合并路径要保留")
     a, b, c = make_tools()
     ts = ToolSet(tools=[a, b, c])
-    plugin = Plugin(pause=False)
+    plugin = Plugin()
     resp = LLMResponse("")
     resp.tool_calls = [
         {"id": "call_a", "type": "function",
@@ -586,8 +608,8 @@ async def case_result_stop():
     a, b, c = make_tools()
     ts = ToolSet(tools=[a, b, c])
     req = Request(ts, Event())
-    plugin = Plugin(pause=False)
-    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, pause_on_hooks=False)
+    plugin = Plugin()
+    runner = eager.EagerToolRunner(plugin, gate(), max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     turn.feed(frag(0, "call_a", "read_a", '{"v": "A"}'))
     turn.feed(frag(1, "call_b", "read_b", '{"v": "B"}'))
@@ -615,8 +637,8 @@ async def case_large_args():
     a, b, c = make_tools()
     ts = ToolSet(tools=[a, b, c])
     req = Request(ts, Event())
-    runner = eager.EagerToolRunner(Plugin(pause=False), gate(),
-                                   max_parallel=0, pause_on_hooks=False)
+    runner = eager.EagerToolRunner(Plugin(), gate(),
+                                   max_parallel=0, preflight_hooks=False)
     turn = runner.prepare(req)
     big = '{"v": "' + ("x" * 70000) + '"}'
     turn.feed(frag(0, "call_a", "read_a", big))

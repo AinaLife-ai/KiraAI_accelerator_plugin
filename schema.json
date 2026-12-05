@@ -489,15 +489,15 @@
           }
         }
       },
-      "pause_on_tool_hooks": {
+      "preflight_tool_hooks": {
         "type": "switch",
-        "name": "Pause when a tool confirmation/permission hook exists",
+        "name": "Run tool confirmation/permission hooks before early execution",
         "default": true,
-        "hint": "If a plugin checks permission or asks for confirmation before a tool runs, skip early execution for this turn to avoid bypassing it.",
+        "hint": "Before a tool starts early, run the same ON_TOOL_CALL handlers the framework would run (confirmation, permission, argument checks). This prevents bypassing multi-decision, pipeline tracers, or approval plugins. Off is not recommended.",
         "locales": {
           "zh": {
-            "name": "检测到工具确认/权限检查时暂停",
-            "hint": "有些插件会在工具执行前要求确认或检查权限；开启后，遇到这类插件就不提前执行，避免绕过确认。"
+            "name": "提前执行前先运行工具确认/权限检查",
+            "hint": "开启（默认）：先跑框架的工具确认/权限/参数守卫钩子，再执行；multi-decision、pipeline-tracer、审批插件都不会被绕过。关闭则直接执行（不推荐）。"
           }
         }
       }

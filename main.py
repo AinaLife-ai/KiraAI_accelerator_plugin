@@ -34,11 +34,7 @@ from .early_sent import chain_signature as _chain_signature
 from .patches import (PatchHandle, PatchRegistry, install, breaker_for,
                       mark_side_effects, contains_mark)
 from .stream_engine import StreamEngine, LLMClientProxy
-from .eager_tools import (
-    EagerToolRunner,
-    execute_tools_with_eager,
-    _has_tool_call_handlers,
-)
+from .eager_tools import EagerToolRunner, execute_tools_with_eager
 from .stream_first import sticker_control_active
 from .auto_thinking import (
     AutoThinkingController,
@@ -292,7 +288,10 @@ class AcceleratorPlugin(BasePlugin):
             self._eager_max_parallel = max(0, int(c_eag.get("max_parallel", 0)))
         except (TypeError, ValueError):
             self._eager_max_parallel = 0
-        self._eager_pause_on_hooks = bool(c_eag.get("pause_on_tool_hooks", True))
+        self._eager_preflight_hooks = bool(
+            c_eag.get("preflight_tool_hooks",
+                      c_eag.get("pause_on_tool_hooks", True))
+        )
         # eager 的名单和并行**共用匹配规则**，但默认都空（= 全部工具）。
         self._eager_gate = ToolGate(
             enabled=True,
@@ -588,6 +587,8 @@ class AcceleratorPlugin(BasePlugin):
             self._install_early_sent_strip()
         if self._tool_gate.enabled or self._eager_enabled:
             self._install_parallel_tools()
+        if self._eager_enabled:
+            self._install_eager_subagent_hooks()
         if self.takeover_memory_dump:
             self._install_memory_dump()
         # ★ 把上次累计的统计读回来 —— 热重载（保存配置）不会清零
@@ -1198,7 +1199,7 @@ class AcceleratorPlugin(BasePlugin):
                 self,
                 self._eager_gate,
                 max_parallel=self._eager_max_parallel,
-                pause_on_hooks=self._eager_pause_on_hooks,
+                preflight_hooks=self._eager_preflight_hooks,
             )
         return StreamEngine(force_stream=self.force_stream, emit=emit,
                             on_complete=_remember, hold_sticker=hold,
@@ -2198,6 +2199,50 @@ class AcceleratorPlugin(BasePlugin):
         except Exception:  # noqa: BLE001
             return False
 
+    def _install_eager_subagent_hooks(self) -> None:
+        """给原生 subagent 的 ON_LLM_REQUEST 挂上事件 + 本次 tool_config。
+
+        为什么挂在 `SubAgentExecutionHooks.on_llm_request`：
+        · 它是框架原生 subagent 的正式入口，在每次 `model.chat` 之前调用；
+        · 它手里有 `SubAgentExecutionContext.event` 和 `SubAgentConfig.execution.tool_config`；
+        · 把这两个值挂到 request 上，StreamEngine 就能安全地给 subagent 做提前执行，
+          同时沿用 subagent 自己的 max_tool_calls / timeout / 权限身份。
+
+        第三方 subagent 插件用自己的 hooks/executor ⇒ 不会挂这两个字段 ⇒ 自动不提前。
+        """
+        try:
+            from core.agent.subagent_executor import SubAgentExecutionHooks
+        except Exception:  # noqa: BLE001
+            logger.debug("[accel] 当前框架没有原生 subagent hooks，跳过")
+            return
+
+        def factory(original):
+            async def on_llm_request(self, *args, **kwargs):
+                # 用 *args/**kwargs 接住未来框架可能新增的参数；前两个仍按
+                # (ctx, request) 读取，取不到就静默跳过，不影响原钩子。
+                await original(self, *args, **kwargs)
+                try:
+                    ctx = args[0] if args else kwargs.get("ctx")
+                    request = args[1] if len(args) > 1 else kwargs.get("request")
+                    event = getattr(ctx, "event", None)
+                    if event is not None and request is not None:
+                        request.__dict__["_accel_subagent_event"] = event
+                    cfg = getattr(self, "config", None)
+                    execution = getattr(cfg, "execution", None)
+                    tool_cfg = getattr(execution, "tool_config", None)
+                    if tool_cfg is not None and request is not None:
+                        request.__dict__["_accel_subagent_tool_config"] = tool_cfg
+                except Exception:  # noqa: BLE001
+                    logger.debug("[accel] subagent 提前执行上下文挂载失败（忽略）",
+                                 exc_info=True)
+            return on_llm_request
+
+        h = PatchHandle("eager_subagent_hooks")
+        if install(h, SubAgentExecutionHooks, "on_llm_request", factory,
+                   owner_token=self) is not None:
+            self.patches.add(h)
+            logger.info("[accel] 原生 subagent 提前执行上下文已安装")
+
     def _install_parallel_tools(self) -> None:
         """同轮工具并行执行（默认关）。
 
@@ -2420,13 +2465,6 @@ class AcceleratorPlugin(BasePlugin):
                 eager = getattr(resp, "_accel_eager", None)
                 if (isinstance(eager, dict) and eager.get("records")
                         and eager.get("owner") == id(plugin)):
-                    if plugin._eager_pause_on_hooks and _has_tool_call_handlers():
-                        # 审批钩子是流中才出现的（极罕见）：放弃提前结果，走正常审批。
-                        return await original(
-                            self, resp, tool_set, config=config,
-                            on_tool_call=on_tool_call,
-                            on_tool_result=on_tool_result,
-                            should_stop=should_stop, **kwargs)
                     await execute_tools_with_eager(
                         plugin, self, resp, tool_set, config=config,
                         on_tool_call=on_tool_call, on_tool_result=on_tool_result,

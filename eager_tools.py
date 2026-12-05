@@ -85,17 +85,17 @@ class _JsonObjectTracker:
         return self.started and self.done and not self.extra
 
 
-def _has_tool_call_handlers() -> bool:
-    """是否有插件注册了 ON_TOOL_CALL（工具确认/权限检查）。
 
-    导入失败时按“有”处理：安全阀宁可多关一次，也不绕过确认。
-    """
-    try:
-        from core.plugin.handlers import EventType, event_handler_reg
 
-        return bool(event_handler_reg.get_handlers(EventType.ON_TOOL_CALL))
-    except Exception:  # noqa: BLE001
-        return True
+class _EagerAgentContext:
+    """ON_TOOL_CALL 钩子需要的 agent_context 最小形状（event/messages）。"""
+
+    __slots__ = ("event", "messages", "new_messages")
+
+    def __init__(self, event: Any, request: Any) -> None:
+        self.event = event
+        self.messages = getattr(request, "messages", []) or []
+        self.new_messages = []
 
 
 def _stat(plugin: Any, key: str, delta: int = 1) -> None:
@@ -116,12 +116,12 @@ class EagerToolRunner:
         gate: Any,
         *,
         max_parallel: int = 0,
-        pause_on_hooks: bool = True,
+        preflight_hooks: bool = True,
     ) -> None:
         self.plugin = plugin
         self.gate = gate
         self.max_parallel = max(0, int(max_parallel or 0))
-        self.pause_on_hooks = bool(pause_on_hooks)
+        self.preflight_hooks = bool(preflight_hooks)
         self._executor_cls = None
         self._tool_result_cls = None
         try:
@@ -162,48 +162,59 @@ class EagerToolRunner:
             except Exception:  # noqa: BLE001
                 return None
         try:
-            # 必须是主 IM 请求链路；acc 的 ON_LLM_REQUEST 会给它挂 SendCtx。
-            # 原生 subagent 的请求没有这个上下文 ⇒ 自动不提前，避免子代理工具
-            # 走主会话的事件/审批语义。
+            # 主 IM 请求由 acc 的 ON_LLM_REQUEST 挂 SendCtx；
+            # 原生 subagent 由 _install_eager_subagent_hooks 挂 SubAgentEvent。
             ctx = getattr(request, "__dict__", {}).get("_accel_ctx")
             event = getattr(ctx, "event", None) if ctx is not None else None
-            if event is None:
-                return None
             tool_set = getattr(request, "tool_set", None)
             if tool_set is None:
                 return None
-            if self.pause_on_hooks and _has_tool_call_handlers():
-                logger.debug("[accel] 检测到 ON_TOOL_CALL（工具确认/权限）⇒ 本轮不提前执行")
+            is_subagent = False
+            if event is None:
+                # 原生 subagent：SubAgentExecutionHooks 在 ON_LLM_REQUEST 里挂了
+                # 事件和本次执行的 tool_config；没有主链路 _accel_ctx 也能安全提前。
+                event = getattr(request, "__dict__", {}).get("_accel_subagent_event")
+                is_subagent = event is not None
+            if event is None:
                 return None
 
             max_calls = 5
             timeout: Optional[float] = 60.0
             try:
-                raw_max = self.plugin.kira_config.get_config(
-                    "bot_config.agent.max_tool_calls_per_turn", 5
-                )
-                max_calls = max(0, int(raw_max))
-            except Exception:  # noqa: BLE001
-                max_calls = 5
-            try:
-                raw_timeout = self.plugin.kira_config.get_config(
-                    "bot_config.agent.tool_call_timeout"
-                )
-                if raw_timeout is None:
-                    # 框架 build_tool_execution_config 对 None 的解释就是“无超时”。
-                    timeout = None
+                if is_subagent:
+                    tc = getattr(request, "__dict__", {}).get(
+                        "_accel_subagent_tool_config", None
+                    )
+                    if tc is not None:
+                        max_calls = max(0, int(getattr(tc, "max_tool_calls_per_step", 5)))
+                        timeout = getattr(tc, "tool_call_timeout", 60.0)
+                    else:
+                        max_calls = 5
+                        timeout = 60.0
                 else:
-                    value = float(raw_timeout)
-                    if value <= 0 or not (
-                        value == value and abs(value) != float("inf")
-                    ):
+                    raw_max = self.plugin.kira_config.get_config(
+                        "bot_config.agent.max_tool_calls_per_turn", 5
+                    )
+                    max_calls = max(0, int(raw_max))
+                    raw_timeout = self.plugin.kira_config.get_config(
+                        "bot_config.agent.tool_call_timeout"
+                    )
+                    if raw_timeout is None:
                         timeout = None
                     else:
-                        timeout = value
+                        value = float(raw_timeout)
+                        if value <= 0 or not (
+                            value == value and abs(value) != float("inf")
+                        ):
+                            timeout = None
+                        else:
+                            timeout = value
             except Exception:  # noqa: BLE001
+                max_calls = 5
                 timeout = 60.0
             return EagerTurn(
                 runner=self,
+                request=request,
                 event=event,
                 tool_set=tool_set,
                 max_calls=max_calls,
@@ -221,6 +232,7 @@ class EagerTurn:
         self,
         *,
         runner: EagerToolRunner,
+        request: Any,
         event: Any,
         tool_set: Any,
         max_calls: int,
@@ -228,6 +240,7 @@ class EagerTurn:
     ) -> None:
         self.runner = runner
         self.plugin = runner.plugin
+        self.request = request
         self.event = event
         self.tool_set = tool_set
         self.max_calls = max(0, int(max_calls))
@@ -319,10 +332,6 @@ class EagerTurn:
         # 只有闭合（或边界空参数）才进入下面的重判定。
         if not force_empty and not state["tracker"].closed:
             return
-        if self.runner.pause_on_hooks and _has_tool_call_handlers():
-            self.disabled = True
-            logger.debug("[accel] 流中检测到 ON_TOOL_CALL ⇒ 停止后续提前执行")
-            return
         gate = self.runner.gate
         if gate is not None:
             try:
@@ -380,6 +389,7 @@ class EagerTurn:
             "id": tool_call_id,
             "index": state["index"],
             "name": name,
+            "call_args": args,
             "args": args,
             "raw": state["raw"],
             "owner": id(self.runner.plugin),
@@ -397,24 +407,59 @@ class EagerTurn:
 
     async def _invoke(self, tool: Any, name: str, args: dict, rec: dict) -> Any:
         ToolResult = self.runner._tool_result_cls
-        try:
-            executor = self.runner._executor_cls(self.event)
-            coro = executor.invoke_tool(tool, args)
-            if self.timeout:
-                result = await asyncio.wait_for(coro, self.timeout)
-            else:
-                result = await coro
-        except asyncio.TimeoutError:
-            result = ToolResult(
-                text=f"Error: Tool '{name}' timed out after {self.timeout}s"
-            )
-            _stat(self.plugin, "eager_timed_out")
-        except asyncio.CancelledError:
-            result = ToolResult(text=f"Error: Tool '{name}' was cancelled")
-            rec["cancelled"] = True
-        except Exception as exc:  # noqa: BLE001
-            result = ToolResult(text=f"Error: Failed to call tool '{name}': {exc}")
-            logger.debug("[accel] 工具提前执行失败：%s: %s", name, exc)
+        exec_args = args
+        result = None
+
+        # 与框架 ToolExecutor 一致：先跑 ON_TOOL_CALL（参数校验/确认/权限/追踪），
+        # 再决定执行或使用钩子给出的结果。这样 multi-decision 的缺参守卫、
+        # pipeline-tracer 的轨迹记录都不会被绕过。
+        if self.runner.preflight_hooks:
+            try:
+                from core.agent.hook_context import ToolCallContext
+                from core.plugin.handlers import EventType, event_handler_reg
+
+                call_ctx = ToolCallContext(
+                    tool_call_id=rec.get("id"),
+                    tool=tool,
+                    arguments=dict(args),
+                    agent_context=_EagerAgentContext(self.event, self.request),
+                )
+                for handler in event_handler_reg.get_handlers(EventType.ON_TOOL_CALL):
+                    await handler.exec_handler(call_ctx)
+                    if call_ctx.result is not None:
+                        break
+                if call_ctx.result is not None:
+                    result = call_ctx.result
+                else:
+                    exec_args = call_ctx.arguments
+                    rec["args"] = exec_args
+            except asyncio.CancelledError:
+                rec["cancelled"] = True
+                return ToolResult(text=f"Error: Tool '{name}' was cancelled")
+            except Exception as exc:  # noqa: BLE001
+                result = ToolResult(
+                    text=f"Tool call hook failed for '{name}': {exc}"
+                )
+
+        if result is None:
+            try:
+                executor = self.runner._executor_cls(self.event)
+                coro = executor.invoke_tool(tool, exec_args)
+                if self.timeout:
+                    result = await asyncio.wait_for(coro, self.timeout)
+                else:
+                    result = await coro
+            except asyncio.TimeoutError:
+                result = ToolResult(
+                    text=f"Error: Tool '{name}' timed out after {self.timeout}s"
+                )
+                _stat(self.plugin, "eager_timed_out")
+            except asyncio.CancelledError:
+                result = ToolResult(text=f"Error: Tool '{name}' was cancelled")
+                rec["cancelled"] = True
+            except Exception as exc:  # noqa: BLE001
+                result = ToolResult(text=f"Error: Failed to call tool '{name}': {exc}")
+                logger.debug("[accel] 工具提前执行失败：%s: %s", name, exc)
         if not isinstance(result, ToolResult):
             result = ToolResult(str(result))
         rec["result"] = result
@@ -526,7 +571,7 @@ async def execute_tools_with_eager(
             rec is not None
             and rec.get("owner") == id(plugin)
             and rec.get("name") == name
-            and rec.get("args") == args
+            and rec.get("call_args") == args
         ):
             return {
                 "kind": "eager",
