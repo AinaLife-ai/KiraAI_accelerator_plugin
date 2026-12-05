@@ -641,6 +641,8 @@ async def execute_tools_with_eager(
                         )
                 if should_stop is not None and should_stop():
                     return
+                # 与框架 ToolExecutor 一致：on_tool_call 可以改写参数。
+                entry["args"] = call_ctx.arguments
                 entry["preset"] = call_ctx.result
             result = await _result_for(entry)
             if not isinstance(result, ToolResult):
@@ -673,6 +675,8 @@ async def execute_tools_with_eager(
                 )
         if should_stop is not None and should_stop():
             return
+        # 与框架 ToolExecutor 一致：on_tool_call 可以改写参数。
+        entry["args"] = call_ctx.arguments
         entry["preset"] = call_ctx.result
 
     raw_results = await asyncio.gather(

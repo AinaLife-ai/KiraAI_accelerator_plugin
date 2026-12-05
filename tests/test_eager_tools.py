@@ -556,6 +556,31 @@ async def case_subagent_request():
     check("没有主链路上下文 ⇒ 不准备", runner.prepare(req) is None)
 
 
+async def case_tool_call_args():
+    print("\n16) on_tool_call 改写参数：eager 合并路径要保留")
+    a, b, c = make_tools()
+    ts = ToolSet(tools=[a, b, c])
+    plugin = Plugin(pause=False)
+    resp = LLMResponse("")
+    resp.tool_calls = [
+        {"id": "call_a", "type": "function",
+         "function": {"name": "read_a", "arguments": '{"v": "old"}'}},
+    ]
+    cfg = ToolExecutionConfig(max_tool_calls_per_step=5,
+                              tool_call_timeout=1.0,
+                              max_tool_output_tokens=10000)
+
+    async def hook(ctx):
+        ctx.arguments["v"] = "hooked"
+
+    await eager.execute_tools_with_eager(
+        plugin, IMToolExecutor(Event()), resp, ts, config=cfg,
+        on_tool_call=hook,
+    )
+    check("工具收到改写后的参数", a.last_args == {"v": "hooked"}, str(a.last_args))
+    check("工具只执行一次", a.calls == 1, f"calls={a.calls}")
+
+
 async def case_result_stop():
     print("\n15) on_tool_result 主动 stop：只保留已处理结果，不产生孤儿")
     a, b, c = make_tools()
@@ -631,6 +656,7 @@ def main():
     asyncio.run(case_subagent_request())
     asyncio.run(case_large_args())
     asyncio.run(case_result_stop())
+    asyncio.run(case_tool_call_args())
 
     print("\n" + ("ALL OK" if not FAILED else f"FAILED: {FAILED}"))
     raise SystemExit(0 if not FAILED else 1)
