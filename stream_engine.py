@@ -201,6 +201,7 @@ class StreamEngine:
         prefer_envelope: bool = False,
         on_complete: Optional[Callable[[Any], None]] = None,
         hold_sticker: bool = True,
+        eager_runner: Any = None,
     ):
         self.force_stream = force_stream
         self.emit = emit
@@ -209,6 +210,8 @@ class StreamEngine:
         self.hold_sticker = hold_sticker
         # 构造完响应后回调（供插件记录"当前响应"，发送层要用它做剥离）
         self.on_complete = on_complete
+        #: 工具提前执行（best-effort）；None = 关闭，零额外开销。
+        self.eager_runner = eager_runner
         self.stats: dict[str, Any] = {}
 
     async def run(self, client: Any, request: LLMRequest, **kwargs) -> LLMResponse:
@@ -277,12 +280,26 @@ class StreamEngine:
                 "[accel] 本请求之前半途失败过（框架正在故障转移重试）⇒ "
                 "本次不抢先发送，整段由框架发送（避免同一段重复）")
 
+        # 工具提前执行（best-effort）：关闭时 eager_runner=None，零开销。
+        eager_turn = None
+        if self.eager_runner is not None:
+            try:
+                eager_turn = self.eager_runner.prepare(request)
+            except Exception:  # noqa: BLE001
+                eager_turn = None
+                logger.debug("[accel] 工具提前执行准备失败（忽略）", exc_info=True)
+
         async def _guarded(source):
             """★ 半途失败时把"已抢发"的事实钉在 request 上，供故障转移抑制（见 run）。"""
             try:
                 async for _c in source:
                     yield _c
             except BaseException:
+                if eager_turn is not None:
+                    try:
+                        eager_turn.abandon()
+                    except Exception:  # noqa: BLE001
+                        pass
                 if emitter is not None and emitter.emitted:
                     try:
                         request.__dict__["_accel_partial_sent"] = True
@@ -304,6 +321,19 @@ class StreamEngine:
             _absorb(chunk, text_parts, reasoning_parts, tool_acc)
             if chunk.tool_calls_delta:
                 saw_tool_call = True
+                if eager_turn is not None:
+                    for _frag in chunk.tool_calls_delta:
+                        try:
+                            eager_turn.feed(_frag)
+                        except Exception:  # noqa: BLE001
+                            logger.debug(
+                                "[accel] 工具提前执行分片处理失败（忽略）",
+                                exc_info=True)
+            if getattr(chunk, "is_final", False) and eager_turn is not None:
+                try:
+                    eager_turn.finalize()
+                except Exception:  # noqa: BLE001
+                    logger.debug("[accel] 工具提前执行收尾失败（忽略）", exc_info=True)
             if chunk.usage:
                 usage = chunk.usage
 
@@ -347,6 +377,12 @@ class StreamEngine:
                         emitter.mark_failed()
                         break
                     emitter.emitted.append(seg)
+
+        if eager_turn is not None:
+            try:
+                eager_turn.finalize()
+            except Exception:  # noqa: BLE001
+                logger.debug("[accel] 工具提前执行收尾失败（忽略）", exc_info=True)
 
         resp = LLMResponse("".join(text_parts))
         resp.reasoning_content = "".join(reasoning_parts)
@@ -428,6 +464,12 @@ class StreamEngine:
             resp.__dict__["_accel_early_sent_count"] = len(_segs)
             resp.__dict__["_accel_early_sent_segments"] = _segs
             resp.__dict__["_accel_full_text"] = resp.text_response
+        if eager_turn is not None:
+            try:
+                eager_turn.attach(resp)
+                stats["eager_started"] = len(eager_turn.records)
+            except Exception:  # noqa: BLE001
+                logger.debug("[accel] 挂载工具提前执行结果失败（忽略）", exc_info=True)
         self.stats = stats
         if self.on_complete is not None:
             try:

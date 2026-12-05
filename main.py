@@ -34,6 +34,11 @@ from .early_sent import chain_signature as _chain_signature
 from .patches import (PatchHandle, PatchRegistry, install, breaker_for,
                       mark_side_effects, contains_mark)
 from .stream_engine import StreamEngine, LLMClientProxy
+from .eager_tools import (
+    EagerToolRunner,
+    execute_tools_with_eager,
+    _has_tool_call_handlers,
+)
 from .stream_first import sticker_control_active
 from .auto_thinking import (
     AutoThinkingController,
@@ -280,6 +285,25 @@ class AcceleratorPlugin(BasePlugin):
             max_parallel=int(c_par.get("max_parallel", 8)),
         )
 
+        # 异步流式工具调用（best-effort，默认关）
+        c_eag = cfg.get("section_eager", {}) or {}
+        self._eager_enabled = bool(c_eag.get("enabled", False))
+        try:
+            self._eager_max_parallel = max(0, int(c_eag.get("max_parallel", 0)))
+        except (TypeError, ValueError):
+            self._eager_max_parallel = 0
+        self._eager_pause_on_hooks = bool(c_eag.get("pause_on_tool_hooks", True))
+        # eager 的名单和并行**共用匹配规则**，但默认都空（= 全部工具）。
+        self._eager_gate = ToolGate(
+            enabled=True,
+            whitelist=list(c_eag.get("whitelist", []) or []),
+            blacklist=list(c_eag.get("blacklist", []) or []),
+            match_exact=bool(c_eag.get("match_exact", False)),
+            max_parallel=8,
+            use_default_blacklist=False,
+        )
+        self._eager_tasks: set = set()
+
         # 外观
         self.wallpaper_enabled = bool(c_app.get("wallpaper_enabled", True))
         self.wallpaper_interval = int(c_app.get("wallpaper_interval", 30))
@@ -375,6 +399,7 @@ class AcceleratorPlugin(BasePlugin):
             "tool_signals": 0, "strip_calls": 0, "parallel_batches": 0, "content_normalized": 0,
             "streamed_calls": 0, "early_sent": 0, "first_seg_s": None,
             "thinking_on": 0, "thinking_off": 0, "thinking_skipped_budget": 0,
+            "eager_started": 0, "eager_done": 0, "eager_timed_out": 0,
         }
 
     # ══════════════════════════════════════════════════════════
@@ -549,9 +574,9 @@ class AcceleratorPlugin(BasePlugin):
     async def initialize(self) -> None:
         self._terminated = False
         logger.info(
-            "[accel] initialize（观测=%s 强制流式=%s 抢先发送=%s 自动思考=%s）",
+            "[accel] initialize（观测=%s 强制流式=%s 抢先发送=%s 自动思考=%s 工具提前=%s）",
             self.observe_enabled, self.force_stream,
-            self.early_send, self.thinking_enabled,
+            self.early_send, self.thinking_enabled, self._eager_enabled,
         )
         if self.takeover_build_client:
             self._install_client_cache()
@@ -561,7 +586,7 @@ class AcceleratorPlugin(BasePlugin):
             self._install_request_hook()
         if self.early_send:
             self._install_early_sent_strip()
-        if self._tool_gate.enabled:
+        if self._tool_gate.enabled or self._eager_enabled:
             self._install_parallel_tools()
         if self.takeover_memory_dump:
             self._install_memory_dump()
@@ -590,6 +615,16 @@ class AcceleratorPlugin(BasePlugin):
         # ★★ 先标记"本实例已终止"：即使下面 uninstall 因"被他人覆盖"而跳过，
         #    旧包装也会立刻变成 pass-through（不再抢先发送/对账）。
         self._terminated = True
+        # 尚未完成的工具提前任务：尽力取消（已经发生的副作用不保证回滚）。
+        for _task in list(getattr(self, "_eager_tasks", ())):
+            try:
+                _task.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._eager_tasks.clear()
+        except Exception:  # noqa: BLE001
+            pass
         # ★ 取消尚未触发的一次性迁移定时器（已触发的任务由自身守卫兜底：
         #   被替换/停用时不会再动配置）
         try:
@@ -1157,8 +1192,17 @@ class AcceleratorPlugin(BasePlugin):
 
         # 没开抢先发送时 hold 没有意义 —— 不检测、也不打那行日志
         hold = self._hold_sticker_now() if emit is not None else False
+        eager = None
+        if self._eager_enabled and not getattr(self, "_terminated", False):
+            eager = EagerToolRunner(
+                self,
+                self._eager_gate,
+                max_parallel=self._eager_max_parallel,
+                pause_on_hooks=self._eager_pause_on_hooks,
+            )
         return StreamEngine(force_stream=self.force_stream, emit=emit,
-                            on_complete=_remember, hold_sticker=hold)
+                            on_complete=_remember, hold_sticker=hold,
+                            eager_runner=eager)
 
     @staticmethod
     def _has_sendable(xml_data: str) -> bool:
@@ -2142,6 +2186,18 @@ class AcceleratorPlugin(BasePlugin):
         return kwargs
 
 
+    def _eager_patch_active(self) -> bool:
+        """eager 只在“本插件仍是 execute_tools 的接管者”时启用。
+
+        如果另一个插件把 execute_tools 整个替换掉，它不会走我们的合并逻辑；
+        此时再提前执行会导致同一工具被它再执行一遍。宁可关闭提前执行。
+        """
+        h = getattr(self, "_tool_patch_handle", None)
+        try:
+            return bool(h is not None and h.active)
+        except Exception:  # noqa: BLE001
+            return False
+
     def _install_parallel_tools(self) -> None:
         """同轮工具并行执行（默认关）。
 
@@ -2359,6 +2415,24 @@ class AcceleratorPlugin(BasePlugin):
                         on_tool_call=on_tool_call, on_tool_result=on_tool_result,
                         should_stop=should_stop, **kwargs)
 
+                # 异步流式工具调用（best-effort）：
+                # 只有本实例挂上的 eager 结果才接管；否则保持原路径。
+                eager = getattr(resp, "_accel_eager", None)
+                if (isinstance(eager, dict) and eager.get("records")
+                        and eager.get("owner") == id(plugin)):
+                    if plugin._eager_pause_on_hooks and _has_tool_call_handlers():
+                        # 审批钩子是流中才出现的（极罕见）：放弃提前结果，走正常审批。
+                        return await original(
+                            self, resp, tool_set, config=config,
+                            on_tool_call=on_tool_call,
+                            on_tool_result=on_tool_result,
+                            should_stop=should_stop, **kwargs)
+                    await execute_tools_with_eager(
+                        plugin, self, resp, tool_set, config=config,
+                        on_tool_call=on_tool_call, on_tool_result=on_tool_result,
+                        should_stop=should_stop)
+                    return
+
                 calls = getattr(resp, "tool_calls", None) or []
                 max_calls = config.max_tool_calls_per_step
                 to_run = calls[:max_calls] if max_calls >= 0 else []
@@ -2500,7 +2574,11 @@ class AcceleratorPlugin(BasePlugin):
         h = PatchHandle("parallel_tools")
         if install(h, ToolExecutor, "execute_tools", factory, owner_token=self) is not None:
             self.patches.add(h)
-            logger.info("[accel] 同轮工具并行已安装·3.2 执行器路径（白名单=%s 黑名单=%d条 全字匹配=%s）",
+            # 记住句柄：另一个插件若把 execute_tools 整个换掉，eager 必须自动关闭，
+            # 否则工具会被它再执行一遍（本插件无法保证别人的执行语义）。
+            self._tool_patch_handle = h
+            logger.info("[accel] 工具执行补丁已安装·3.2 执行器路径（并行开关=%s 提前执行=%s 白名单=%s 黑名单=%d条 全字匹配=%s）",
+                        gate.enabled, getattr(self, "_eager_enabled", False),
                         gate.whitelist or "全部", len(gate.blacklist), gate.match_exact)
 
     def _frame_delay(self) -> tuple[float, float]:

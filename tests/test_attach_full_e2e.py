@@ -135,7 +135,7 @@ async def main():
     expected = {"reuse_http_client", "stream_engine"}
     if plugin.force_stream or plugin.early_send:
         expected.add("early_sent_dedupe_delivery" if GEN != "2" else "early_sent_strip")
-    if plugin._tool_gate.enabled:
+    if plugin._tool_gate.enabled or getattr(plugin, "_eager_enabled", False):
         expected.add("parallel_tools")
     if plugin.takeover_memory_dump and GEN == "2":
         expected.add("memory_dump")        # 3.0 会话持久化改 SQLite，无此 API（插件会优雅跳过）

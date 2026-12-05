@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Iterable, Optional
+from typing import Iterable, Optional
 
 logger = logging.getLogger("kira_accelerator")
 
@@ -89,10 +89,15 @@ class ToolGate:
         blacklist: Optional[Iterable[str]] = None,
         match_exact: bool = False,
         max_parallel: int = 8,
+        use_default_blacklist: bool = True,
     ):
         self.enabled = enabled
         self.whitelist = [s for s in (whitelist or []) if str(s).strip()]
-        self.blacklist = [s for s in (blacklist or DEFAULT_BLACKLIST) if str(s).strip()]
+        # 并行路径：空黑名单 = 用内置默认（历史行为）。
+        # eager 路径：use_default_blacklist=False，空黑名单就是**真的空**（默认全部工具）。
+        if use_default_blacklist and not blacklist:
+            blacklist = DEFAULT_BLACKLIST
+        self.blacklist = [s for s in (blacklist or []) if str(s).strip()]
         self.match_exact = match_exact
         self.max_parallel = max(1, int(max_parallel))
 

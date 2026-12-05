@@ -419,13 +419,97 @@
       }
     }
   },
-  "section_takeover": {
+  "section_eager": {
     "type": "section",
-    "name": "5. Low-level takeover",
+    "name": "5. Async streaming tool calls (best-effort)",
     "collapsed": true,
     "locales": {
       "zh": {
-        "name": "⑤ 底层接管"
+        "name": "⑤ 异步流式工具调用（best-effort）· 工具抢先执行（实验）"
+      }
+    },
+    "fields": {
+      "enabled": {
+        "type": "switch",
+        "name": "Enable async streaming tool calls (best-effort)",
+        "default": false,
+        "hint": "Start a tool as soon as its arguments are complete, before the model finishes the whole reply. Results go to the model on the next call. May repeat or reorder tool calls; off by default.",
+        "locales": {
+          "zh": {
+            "name": "启用异步流式工具调用（best-effort）",
+            "hint": "模型还在回复时，工具参数一完整就先执行；结果在下一轮交给模型。best-effort = 尽力而为：成功轮尽量不重不漏，失败/重试不保证。可能重复执行或乱序；默认关闭。"
+          }
+        }
+      },
+      "max_parallel": {
+        "type": "integer",
+        "name": "Max concurrent early executions",
+        "default": 0,
+        "hint": "0 = no extra limit (the framework's per-turn tool limit still applies).",
+        "locales": {
+          "zh": {
+            "name": "最大同时提前执行数",
+            "hint": "0 = 不限制（仍受每轮工具数上限约束）。"
+          }
+        }
+      },
+      "whitelist": {
+        "type": "list",
+        "name": "Only early-execute these tools",
+        "default": [],
+        "hint": "Empty = all tools. Non-empty = only these tools may start early.",
+        "locales": {
+          "zh": {
+            "name": "只提前执行这些工具",
+            "hint": "留空 = 全部工具；填了只提前名单内的工具。"
+          }
+        }
+      },
+      "blacklist": {
+        "type": "list",
+        "name": "Do not early-execute these tools",
+        "default": [],
+        "hint": "Takes priority over the whitelist. Empty = no extra exclusions.",
+        "locales": {
+          "zh": {
+            "name": "不提前执行这些工具",
+            "hint": "优先于上面的名单；留空 = 不额外排除。"
+          }
+        }
+      },
+      "match_exact": {
+        "type": "switch",
+        "name": "Exact name match",
+        "default": false,
+        "hint": "Off: a keyword matches anywhere in the name. On: the name must match exactly.",
+        "locales": {
+          "zh": {
+            "name": "全字匹配",
+            "hint": "关（默认）：关键词命中即可；开：工具名必须完全相等。"
+          }
+        }
+      },
+      "pause_on_tool_hooks": {
+        "type": "switch",
+        "name": "Pause when a tool confirmation/permission hook exists",
+        "default": true,
+        "hint": "If a plugin checks permission or asks for confirmation before a tool runs, skip early execution for this turn to avoid bypassing it.",
+        "locales": {
+          "zh": {
+            "name": "检测到工具确认/权限检查时暂停",
+            "hint": "有些插件会在工具执行前要求确认或检查权限；开启后，遇到这类插件就不提前执行，避免绕过确认。"
+          }
+        }
+      }
+    }
+  },
+  "section_takeover": {
+    "type": "section",
+    "name": "6. Low-level takeover",
+    "collapsed": true,
+    "locales": {
+      "zh": {
+        "name": "⑥ 底层接管"
       }
     },
     "fields": {
@@ -459,11 +543,11 @@
   },
   "section_appearance": {
     "type": "section",
-    "name": "6. Appearance - skin rotation",
+    "name": "7. Appearance - skin rotation",
     "collapsed": false,
     "locales": {
       "zh": {
-        "name": "⑥ 外观 · 皮肤轮换"
+        "name": "⑦ 外观 · 皮肤轮换"
       }
     },
     "fields": {
