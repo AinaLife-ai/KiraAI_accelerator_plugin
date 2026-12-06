@@ -1,27 +1,29 @@
 {
   "plugin_id": "kira_accelerator",
   "display_name": "KiraAI Accelerator",
-  "version": "1.0.99",
+  "version": "1.1.0",
   "author": "znq19",
   "repo": "https://github.com/znq19/KiraAI_accelerator_plugin",
-  "description": "Speed up KiraAI's processing and replies: it streams as it writes, so the first sentence appears in about a second instead of after the whole answer. Plus auto on-demand thinking — every optimisation is toggleable, self-recovering, and applies live from the WebUI panel.",
-  "core_version": ">=2.33.1",
+  "description": "Speed up KiraAI's processing and replies: it streams as it writes, so the first sentence appears in about a second instead of after the whole answer. Optional best-effort async streaming tool calls start a tool as soon as its arguments are complete. Plus auto on-demand thinking — every optimisation is toggleable, self-recovering, and applies live from the WebUI panel.",
+  "core_version": ">=3.2.0",
   "tags": [
     "performance",
     "latency",
     "streaming",
     "thinking",
-    "agent"
+    "agent",
+    "tools",
+    "prefetch"
   ],
   "icon": "icon.png",
   "locales": {
     "zh": {
       "display_name": "KiraAI 提速器",
-      "description": "加快 KiraAI 处理和回复速度，边写边发约一秒就能看到第一句，而不是等整段写完；并自动判断该不该深度思考。所有优化可开可关、失败自动恢复，侧边栏面板里改配置即时生效。"
+      "description": "加快 KiraAI 处理和回复速度，边写边发约一秒就能看到第一句，而不是等整段写完；可选「异步流式工具调用（best-effort）」，工具参数一完整就提前执行；并自动判断该不该深度思考。所有优化可开可关、失败自动恢复，侧边栏面板里改配置即时生效。"
     },
     "en": {
       "display_name": "KiraAI Accelerator",
-      "description": "Speed up KiraAI's processing and replies: it streams as it writes, so the first sentence appears in about a second instead of after the whole answer. Plus auto on-demand thinking — every optimisation is toggleable, self-recovering, and applies live from the WebUI panel."
+      "description": "Speed up KiraAI's processing and replies: it streams as it writes, so the first sentence appears in about a second instead of after the whole answer. Optional best-effort async streaming tool calls start a tool as soon as its arguments are complete. Plus auto on-demand thinking — every optimisation is toggleable, self-recovering, and applies live from the WebUI panel."
     }
   },
   "icon-dark": "icon.png"

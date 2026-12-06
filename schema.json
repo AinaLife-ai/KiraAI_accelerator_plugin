@@ -97,7 +97,13 @@
         "type": "switch",
         "name": "内容级去重（防引用回复重发）",
         "default": true,
-        "hint": "抢先发送后，如果模型在同一响应里又写了一个与已发段内容相同、仅多 reply/at 的块，整块丢弃（只丢 quote/@ 元数据，正文/媒体不丢），避免群里出现「正文 @昵称 正文」。正文或媒体有任何差异都不会删。默认：开。"
+        "hint": "抢先发送后，如果模型在同一响应里又写了一个与已发段内容相同、仅多 reply/at 的块，整块丢弃（只丢 quote/@ 元数据，正文/媒体不丢），避免群里出现「正文 @昵称 正文」。正文或媒体有任何差异都不会删。默认：开。",
+        "locales": {
+          "zh": {
+            "name": "内容级去重（防引用回复重发）",
+            "hint": "抢先发送后，如果模型在同一响应里又写了一个与已发段内容相同、仅多 reply/at 的块，整块丢弃（只丢 quote/@ 元数据，正文/媒体不丢），避免群里出现「正文 @昵称 正文」。正文或媒体有任何差异都不会删。默认：开。"
+          }
+        }
       },
       "hold_sticker": {
         "type": "switch",
@@ -419,13 +425,97 @@
       }
     }
   },
-  "section_takeover": {
+  "section_eager": {
     "type": "section",
-    "name": "5. Low-level takeover",
+    "name": "5. Async streaming tool calls (best-effort)",
     "collapsed": true,
     "locales": {
       "zh": {
-        "name": "⑤ 底层接管"
+        "name": "⑤ 异步流式工具调用（best-effort）· 工具抢先执行（实验）"
+      }
+    },
+    "fields": {
+      "enabled": {
+        "type": "switch",
+        "name": "Enable async streaming tool calls (best-effort)",
+        "default": false,
+        "hint": "Start a tool as soon as its arguments are complete, before the model finishes the whole reply. Results go to the model on the next call. May repeat or reorder tool calls; off by default.",
+        "locales": {
+          "zh": {
+            "name": "启用异步流式工具调用（best-effort）",
+            "hint": "模型还在回复时，工具参数一完整就先执行；结果在下一轮交给模型。best-effort = 尽力而为：成功轮尽量不重不漏，失败/重试不保证。可能重复执行或乱序；默认关闭。"
+          }
+        }
+      },
+      "max_parallel": {
+        "type": "integer",
+        "name": "Max concurrent early executions",
+        "default": 0,
+        "hint": "0 = no extra limit (the framework's per-turn tool limit still applies).",
+        "locales": {
+          "zh": {
+            "name": "最大同时提前执行数",
+            "hint": "0 = 不限制（仍受每轮工具数上限约束）。"
+          }
+        }
+      },
+      "whitelist": {
+        "type": "list",
+        "name": "Only early-execute these tools",
+        "default": [],
+        "hint": "Empty = all tools. Non-empty = only these tools may start early.",
+        "locales": {
+          "zh": {
+            "name": "只提前执行这些工具",
+            "hint": "留空 = 全部工具；填了只提前名单内的工具。"
+          }
+        }
+      },
+      "blacklist": {
+        "type": "list",
+        "name": "Do not early-execute these tools",
+        "default": [],
+        "hint": "Takes priority over the whitelist. Empty = no extra exclusions.",
+        "locales": {
+          "zh": {
+            "name": "不提前执行这些工具",
+            "hint": "优先于上面的名单；留空 = 不额外排除。"
+          }
+        }
+      },
+      "match_exact": {
+        "type": "switch",
+        "name": "Exact name match",
+        "default": false,
+        "hint": "Off: a keyword matches anywhere in the name. On: the name must match exactly.",
+        "locales": {
+          "zh": {
+            "name": "全字匹配",
+            "hint": "关（默认）：关键词命中即可；开：工具名必须完全相等。"
+          }
+        }
+      },
+      "preflight_tool_hooks": {
+        "type": "switch",
+        "name": "Run tool confirmation/permission hooks before early execution",
+        "default": true,
+        "hint": "Before a tool starts early, run the same ON_TOOL_CALL handlers the framework would run (confirmation, permission, argument checks). This prevents bypassing multi-decision, pipeline tracers, or approval plugins. Off is not recommended.",
+        "locales": {
+          "zh": {
+            "name": "提前执行前先运行工具确认/权限检查",
+            "hint": "开启（默认）：先跑框架的工具确认/权限/参数守卫钩子，再执行；multi-decision、pipeline-tracer、审批插件都不会被绕过。关闭则直接执行（不推荐）。"
+          }
+        }
+      }
+    }
+  },
+  "section_takeover": {
+    "type": "section",
+    "name": "6. Low-level takeover",
+    "collapsed": true,
+    "locales": {
+      "zh": {
+        "name": "⑥ 底层接管"
       }
     },
     "fields": {
@@ -459,11 +549,11 @@
   },
   "section_appearance": {
     "type": "section",
-    "name": "6. Appearance - skin rotation",
+    "name": "7. Appearance - skin rotation",
     "collapsed": false,
     "locales": {
       "zh": {
-        "name": "⑥ 外观 · 皮肤轮换"
+        "name": "⑦ 外观 · 皮肤轮换"
       }
     },
     "fields": {

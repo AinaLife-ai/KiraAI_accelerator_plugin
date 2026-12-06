@@ -140,6 +140,27 @@ finally:
 check("3.x 既有映射失败路径仍保持原行为", B2 in parsed and C in parsed, parsed)
 check("3.x 既有 ID 顺序不变", ids == ["E1", "E2", "E3"], ids)
 
+print("\n## 7) 当前响应键漂移 + 旧同文缓存：仍要精确剥离")
+mp7 = FakeDelivery()
+plugin7 = main_mod.AcceleratorPlugin(Ctx(mp7), {})
+plugin7.early_send = True
+plugin7._install_early_sent_strip()
+try:
+    current = types.SimpleNamespace(text_response=B1)
+    plugin7._resp_by_sid["stale-same-text"] = types.SimpleNamespace(text_response=B1)
+    k7 = plugin7._ckey(SID, "old-turn")
+    plugin7._resp_by_sid[k7] = current
+    plugin7._sent_ledger[k7] = [B1]
+    plugin7._early_results[k7] = [KiraIMSentResult(message_id="E1", ok=True)]
+    CURRENT = mp7
+    asyncio.run(plugin7._remember_active_response(None, current))
+    mp7.parsed = []
+    asyncio.run(mp7.parse_xml(B1, None))
+    parsed7 = mp7.parsed[-1] if mp7.parsed else ""
+    check("键漂移且存在旧同文缓存时不重发", parsed7.strip() in ("", "<msg/>"), repr(parsed7))
+finally:
+    plugin7.patches.uninstall_all()
+
 print("\n" + "=" * 64)
 print(f"通过 {len(PASS)}，失败 {len(FAIL)}")
 if FAIL:
