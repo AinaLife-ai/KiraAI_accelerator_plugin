@@ -157,7 +157,8 @@ def _build_tags():
         plugin._closing = False
         plugin._manager = object()          # 非 None 即可（不真的发图）
 
-        def _fake_schedule(emotion, recent_context, sid):
+        def _fake_schedule(*args, **kwargs):
+            # 兼容插件不同版本的签名（1.6.1 起多了 tag_value / event_id）
             counter["n"] += 1
 
         plugin._schedule_sticker_send = _fake_schedule
