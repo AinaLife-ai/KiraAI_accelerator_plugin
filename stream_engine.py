@@ -37,7 +37,31 @@ from .early_sent import mark_early_sent as _mark_early_sent
 #    但**不能用全局集合** —— SubAgent 那类插件会**并发**用同一个 client 发起多个调用
 #    （实测 KiraAI-subagent-plugin/main.py:1344），全局集合会把并发的第二个调用
 #    误判成递归 ⇒ 流式能力随机失效。contextvars 是 task-local 的，天然正确。
-_IN_FLIGHT: contextvars.ContextVar[tuple] = contextvars.ContextVar("accel_inflight", default=())
+#
+# ★★★ 2026-12-08 修：contextvars 是**按任务复制**的 —— `asyncio.create_task()`
+#    会把创建那一刻的上下文**抄一份**给子任务。于是插件在流式过程中起一个后台任务
+#    再调同一个 client（实测：sticker-plus 在抢发解析里起任务做 VLM 选图），
+#    子任务看到 `_IN_FLIGHT` 里还留着这个 client ⇒ 被误判成"递归" ⇒
+#    抛出一个**消息为空**的 `_RecursionGuard` ⇒ 插件的 `except Exception` 只能打出
+#    `VLM selection failed, falling back to random: `（冒号后面什么都没有）。
+#    ⇒ 判据改成 **(client, 当前任务)** 二元组：真正的递归是**同一个任务**里重入，
+#      子任务换了个 task id，不该命中。
+_IN_FLIGHT: contextvars.ContextVar[tuple] = contextvars.ContextVar(
+    "accel_inflight", default=())
+
+#: 正在"回退到非流式"的 (client, task)。用来阻断 wrapped.chat 又绕回我们时的死循环。
+_FALLBACK: contextvars.ContextVar[tuple] = contextvars.ContextVar(
+    "accel_fallback", default=())
+
+
+def _task_key():
+    """当前 asyncio 任务的标识（取不到就返回 None）。"""
+    try:
+        import asyncio as _a
+        task = _a.current_task()
+        return id(task) if task is not None else None
+    except Exception:  # noqa: BLE001
+        return None
 
 logger = logging.getLogger("kira_accelerator")
 
@@ -155,8 +179,29 @@ class LLMClientProxy:
         # 每次调用一个新引擎 ⇒ 统计不串（并发安全）。
         # ★ 必须把 request 传进工厂：发送上下文（会话 sid 等）挂在它身上，
         #   工厂拿不到就会退回实例变量 ⇒ 并发会话下消息会发串（线上事故）。
-        return await object.__getattribute__(self, "_engine_factory")(request).run(
-            object.__getattribute__(self, "_wrapped"), request, **kwargs)
+        wrapped = object.__getattribute__(self, "_wrapped")
+        factory = object.__getattribute__(self, "_engine_factory")
+        try:
+            return await factory(request).run(wrapped, request, **kwargs)
+        except (_RecursionGuard, _NoStreamSupport):
+            # ★★★ 2026-12-08：**降级到非流式**，而不是把异常抛给调用方。
+            #   历史问题：这条路径没有 catch，`_RecursionGuard`（message 为空）
+            #   直接冒到插件里 —— sticker-plus 的 VLM 选图只看到
+            #   `VLM selection failed, falling back to random: `（冒号后什么都没有），
+            #   于是每次都退回随机选图（用户反馈"关了 acc 就没这个报错"）。
+            #   语义与 `make_chat_wrapper` 一致：流式不可用 ⇒ 老老实实走原实现。
+            key = (id(wrapped), _task_key())
+            if key in _FALLBACK.get():
+                # 已经回退过一次又绕回来（对方也包了 chat）⇒ 不能再退，避免死循环
+                raise
+            token = _FALLBACK.set(_FALLBACK.get() + (key,))
+            try:
+                logger.debug(
+                    "[accel] 该客户端流式不可用（递归/无 chat_stream）⇒ 本次走非流式")
+                return await wrapped.chat(request, **kwargs)
+            finally:
+                _FALLBACK.reset(token)
+
 
     # chat_stream 原样透传（不要再包一层，避免互相干扰）。
     # ★ property：插件（如 qqbot-fullmsg-bridge）会在客户端上包一层 chat_stream
@@ -216,7 +261,9 @@ class StreamEngine:
 
     async def run(self, client: Any, request: LLMRequest, **kwargs) -> LLMResponse:
         stack = _IN_FLIGHT.get()
-        if id(client) in stack:
+        # ★ 判据是 (client, 当前任务)：子任务里的同一 client **不算**递归。
+        _cur = (id(client), _task_key())
+        if _cur in stack:
             # ── 递归护栏命中：这个 client 正在**同一次调用栈**里被我们处理 ──
             # 说明它的 chat_stream 是「基类兜底实现」（内部调 chat），
             # 此时流式路径不可用 ⇒ 交回原实现（调用方会走 _original_chat）。
@@ -244,7 +291,7 @@ class StreamEngine:
         except Exception:  # noqa: BLE001
             suppressed = False
 
-        token = _IN_FLIGHT.set(stack + (id(client),))
+        token = _IN_FLIGHT.set(stack + (_cur,))
         try:
             resp = await self._run_streaming(
                 client, request, _suppress_emit=suppressed, **kwargs)
