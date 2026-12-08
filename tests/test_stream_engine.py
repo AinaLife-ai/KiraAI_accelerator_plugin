@@ -214,8 +214,8 @@ async def main() -> None:
     except _se._RecursionGuard:
         check("正常调用不被误判为递归", False, "误报")
 
-    # 直接构造重入条件
-    tok = _se._IN_FLIGHT.set((id(c4b),))
+    # 直接构造重入条件（v1.1.1 起判据是 (client, 当前任务) 二元组）
+    tok = _se._IN_FLIGHT.set(((id(c4b), _se._task_key()),))
     try:
         try:
             await eng4b.run(c4b, _Request())
