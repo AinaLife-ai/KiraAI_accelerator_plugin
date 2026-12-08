@@ -303,6 +303,41 @@ async def main():
         check("★ message_id 对位：文字段有 ID，被消费段留空",
               ids == ["M1", ""], str(ids))
 
+    # ── 4c) 框架内置纯标签解析失败 ⇒ 仍然交回框架（保留重试） ──
+    plugin8, _ctx8 = _mk_plugin()
+    ev8 = _Event(sid="qq:dm:pure")
+    ts8 = TagSet()
+
+    class _ImgTag(BaseTag):
+        """内置 <img> 的失败形态：路径还没落盘 ⇒ 返回 []。"""
+
+        name = "img"
+
+        async def handle(self, value, **kwargs):
+            return []
+
+    ts8.register(_ImgTag())
+    ok8 = await plugin8._emit_segment(
+        "<msg><img>data/temp/missing.png</img></msg>",
+        main_mod.SendCtx("qq:dm:pure", ev8, ts8),
+    )
+    check("★ 内置纯标签（<img> 解析失败）仍交回框架重试",
+          ok8 is False, f"delivered={ok8}")
+
+    # ── 4d) 与「输出改写器」共存：只改 <text> 正文 ⇒ 标签段仍能精确剥离 ──
+    # 实测 output_word_replacer 2.2.1 的 _rewrite_fragment 是标签栈感知的：
+    # 只在栈顶是 text（或不在标签里）时替换，<sticker_plus> 的正文原样保留。
+    # 这里用"只改 text 正文"的模拟改写，锁住「改写后仍能剥掉标签段」。
+    es = _env.load("early_sent")
+    written = ("<msg><text>行行 我不接</text></msg>"
+               "<msg><sticker_plus>行行</sticker_plus></msg>")
+    rewritten = written.replace("行行 我不接", "星师傅 我不接")   # 只改 text 正文
+    segs = ["<msg><text>行行 我不接</text></msg>",
+            "<msg><sticker_plus>行行</sticker_plus></msg>"]
+    left = es.strip_early_sent_smart(rewritten, len(segs), segs)
+    check("★ 正文被改写后，标签段仍被精确剥离", "<sticker_plus" not in left, repr(left))
+    check("★ 改写后的正文仍然保留（不误删）", "星师傅" in left, repr(left))
+
     # ── 5) 纯文本 / 空 msg 不受影响 ──
     plugin5, ctx5 = _mk_plugin()
     event5 = _Event(sid="qq:dm:plain")

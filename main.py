@@ -75,6 +75,15 @@ class _SentIdPlaceholder:
 #: 用于判断「这一段的标签是否可能带副作用」（见 `_emit_segment` 的消费逻辑）。
 _SEG_TAG = re.compile(r"<\s*(?!msg\b)([A-Za-z_][\w.:-]*)[\s/>]")
 
+#: 框架**内置**的「纯标签」：它们只把内容变成元素，不做任何副作用，
+#: 而且解析失败时**重试是有意义的**（例如 `<img>` 的路径还没落盘）。
+#: ⇒ 遇到这些标签返回空，仍然按旧行为把整段交回框架（保留重试）。
+#: 名单之外的（插件注册的）标签一律按「可能带副作用」处理 —— 见 `_emit_segment`。
+_PURE_BUILTIN_TAGS = frozenset({
+    "text", "at", "reply", "img", "selfie", "record", "video",
+    "file", "forward", "emoji", "poke",
+})
+
 
 def _segment_has_tag(seg: str) -> bool:
     """这一段里是否有除 `<msg>` 之外的标签（闭合/自闭合/带属性都算）。"""
@@ -82,6 +91,14 @@ def _segment_has_tag(seg: str) -> bool:
         return any(m.group(1) for m in _SEG_TAG.finditer(seg or ""))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _segment_tags(seg: str) -> set:
+    """段内出现的标签名（小写）。"""
+    try:
+        return {m.group(1).lower() for m in _SEG_TAG.finditer(seg or "") if m.group(1)}
+    except Exception:  # noqa: BLE001
+        return set()
 
 
 def _make_id_placeholder(message_results):
@@ -2070,7 +2087,8 @@ class AcceleratorPlugin(BasePlugin):
         #   或已经有链发出去过（`delivered=True` 走正常台账）。
         #   守卫：tests/test_sticker_plus_compat.py
         if (self.consume_tag_segments and not delivered and not had_sendable
-                and _segment_has_tag(seg)):
+                and _segment_has_tag(seg)
+                and bool(_segment_tags(seg) - _PURE_BUILTIN_TAGS)):
             logger.info(
                 "[accel] 本段标签只做副作用、未产出元素（如 <sticker_plus>）"
                 " ⇒ 视为已消费，不再交回框架（防标签执行两遍）")
