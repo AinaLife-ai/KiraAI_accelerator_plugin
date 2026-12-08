@@ -71,6 +71,19 @@ class _SentIdPlaceholder:
         self.message_id = message_id
 
 
+#: 段内是否有**除 `<msg>` 以外**的标签（含自闭合、带属性、带命名空间）。
+#: 用于判断「这一段的标签是否可能带副作用」（见 `_emit_segment` 的消费逻辑）。
+_SEG_TAG = re.compile(r"<\s*(?!msg\b)([A-Za-z_][\w.:-]*)[\s/>]")
+
+
+def _segment_has_tag(seg: str) -> bool:
+    """这一段里是否有除 `<msg>` 之外的标签（闭合/自闭合/带属性都算）。"""
+    try:
+        return any(m.group(1) for m in _SEG_TAG.finditer(seg or ""))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _make_id_placeholder(message_results):
     """给「被去重删掉、从未发送」的 <msg> 造一个**与框架同类型**的空结果。
 
@@ -260,6 +273,10 @@ class AcceleratorPlugin(BasePlugin):
         self.early_send = bool(c_str.get("early_send", True))
         #: 内容级去重：与已发段同内容、仅多 reply/at 的残留块整块丢弃（可关）
         self.dedupe_blocks = bool(c_str.get("dedupe_blocks", True))
+        #: 段内标签只做副作用、不产出元素时，本段是否视为"已消费"（默认开）。
+        #: 开：标签（如 <sticker_plus>）只执行一次 —— 抢发那遍执行过，就不再交回框架。
+        #: 关：回到旧行为（交回框架重试），但副作用型标签会被执行两遍（重复发表情）。
+        self.consume_tag_segments = bool(c_str.get("consume_tag_segments", True))
         #: 「结构会被下游插件改写的段（表情合并段）不抢发」—— 关掉就回到旧行为：
         #: 合并段立刻发（快），但 qq-enhance/sticker-control 的「表情独立成行」失效。
         #: 注意：**只有检测到表情控制真的开着**才会生效（见 `_hold_sticker_now`）。
@@ -2020,6 +2037,50 @@ class AcceleratorPlugin(BasePlugin):
                     KiraIMSentResult(message_id=None, ok=True))
             except Exception:  # noqa: BLE001
                 logger.debug("[accel] 记录接管占位结果失败（不影响已投递的事实）")
+            try:
+                self._mark_sent(ctx)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._stats["early_sent"] += 1
+                if self._stats["first_seg_s"] is None:
+                    self._stats["first_seg_s"] = 0.0
+            except Exception:  # noqa: BLE001
+                pass
+
+        # ★★★ 段内标签「只做副作用、不产出元素」⇒ 本段必须由我们消费掉（2026-12-08）。
+        #
+        #   生态实例：`<sticker_plus>`（KiraAI sticker-plus 插件）的 tag handler
+        #   不返回元素，而是**自己在一个后台任务里把表情发出去**（return []）。
+        #   我们这一遍解析**已经执行过** handle()；如果因为"没有可发链"就把整段
+        #   交回框架，框架会**再解析一次** ⇒ handle() 跑两遍 ⇒ 用户收到两张表情
+        #   （线上日志实证：13:11:16 随机兜底发 1 张，13:11:18 VLM 选中又发 1 张）。
+        #
+        #   不变量（与"已交付"同一套）：
+        #     **凡是我们解析过的段，就必须从框架那遍文本里剥离** —— 要么"已发送"，
+        #     要么"已被标签消费"。两者都算 delivered，台账 + 占位结果照记。
+        #
+        #   为什么安全（不丢内容）：
+        #     · 解析成功但零元素 ⇒ 框架那遍解析出来同样是零元素（同一 tag_set、
+        #       同一次请求状态）⇒ 剥离前后"发出去的东西"完全相同；
+        #     · 纯过滤语义（插件故意丢弃）⇒ 框架那遍也会丢 ⇒ 结果一致；
+        #     · 只有"标签只是副作用的副作用"才真正改变行为 —— 而那正是要修的重复。
+        #   什么时候**不**消费：解析抛异常（已在上面的 except 里交回）、
+        #   段里**没有任何标签**（如 `<msg/>`，消费它没有意义）、
+        #   或已经有链发出去过（`delivered=True` 走正常台账）。
+        #   守卫：tests/test_sticker_plus_compat.py
+        if (self.consume_tag_segments and not delivered and not had_sendable
+                and _segment_has_tag(seg)):
+            logger.info(
+                "[accel] 本段标签只做副作用、未产出元素（如 <sticker_plus>）"
+                " ⇒ 视为已消费，不再交回框架（防标签执行两遍）")
+            delivered = True
+            try:
+                from core.chat.message_utils import KiraIMSentResult
+                self._early_results.setdefault(_k, []).append(
+                    KiraIMSentResult(message_id=None, ok=True))
+            except Exception:  # noqa: BLE001
+                logger.debug("[accel] 记录标签消费占位失败（不影响已消费的事实）")
             try:
                 self._mark_sent(ctx)
             except Exception:  # noqa: BLE001

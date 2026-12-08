@@ -105,6 +105,18 @@
           }
         }
       },
+      "consume_tag_segments": {
+        "type": "switch",
+        "name": "Treat tag-only segments as delivered",
+        "default": true,
+        "hint": "When a <msg> contains only tags that produce no visible element (for example <sticker_plus>, which sends its own sticker in the background), the segment is treated as already handled so the framework does not run the tag a second time. Off restores the old retry behaviour, at the cost of duplicate side effects.",
+        "locales": {
+          "zh": {
+            "name": "标签段只执行一次（防重复发表情）",
+            "hint": "开启（默认）：像 <sticker_plus> 这种「自己发、不产出可见元素」的标签，抢先发送那遍已经执行过，就不再交回框架执行第二遍。关闭则回到旧行为（交回框架重试），但副作用型标签会被执行两次 —— 例如表情包发两张。"
+          }
+        }
+      },
       "hold_sticker": {
         "type": "switch",
         "name": "Hold sticker-bearing segments (only when sticker control is on)",

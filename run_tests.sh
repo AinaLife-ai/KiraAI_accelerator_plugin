@@ -56,6 +56,7 @@ run "★★3.2 执行器并行（等价+并发）" tests/test_parallel_32.py
 run "★★异步流式工具调用（best-effort）" tests/test_eager_tools.py
 run "★★原生 subagent 不被提前执行" tests/test_eager_native_subagent.py
 run "★★3.4.2 动态注入工具也能提前" tests/test_eager_dynamic_tools.py
+run "★★★sticker-plus 兼容（标签只执行一次）" tests/test_sticker_plus_compat.py
 run "壁纸轮换 rotation"       tests/test_rotation.py
 run "插件兼容性 compat"       tests/test_compat.py
 run "★★插件链式共存（实例级接管/流式旁听）" tests/test_plugin_instance_chain.py

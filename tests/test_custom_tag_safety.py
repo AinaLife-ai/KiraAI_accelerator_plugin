@@ -14,10 +14,14 @@
    （副作用/生成不会跑两遍）——这正是 2.x 的行为（框架压根看不到那些段）；
 2. **没成功交付就绝不剥离**（宁可重复，绝不丢内容）：
    · handler 在 acc 那遍抛异常；
-   · handler 产出空列表（没有可发元素）；
    · **root 级标签**（`parent=None`，交回框架执行）；
    · 一段里有多条链，**中途发送失败**；
    以上情形 acc **不记账** ⇒ 剥离时找不到锚点 ⇒ 框架照常处理整段。
+   2b. **例外（v1.1.1 起）**：段内标签"只做副作用、不产出元素"（如
+   `<sticker_plus>` 自己后台发图、`<ignore>` 只改屏蔽名单）⇒ 视为**已消费**。
+   因为 acc 那遍解析**已经执行过** handle()，再交回框架就会执行第二遍
+   （sticker-plus 实测：一次请求发两张表情）。可用
+   `section_stream.consume_tag_segments=false` 回退到旧行为。
 3. **不认识的元素类型**（自定义元素、没有 text 也没有可解析身份）：
    链级对账靠「元素种类完全一致 + 本轮顺序」配对（v1.0.85）也能出账 ⇒ 不重复。
 4. 剥离 + 本轮反查是**毫秒级**（大响应实测），不堵塞事件循环。
@@ -152,11 +156,11 @@ class _MP:
         return KiraIMSentResult(message_id="M%d" % len(self.sent), ok=True)
 
 
-def _mk_plugin(mp=None):
+def _mk_plugin(mp=None, cfg=None):
     d = _Delivery()
     ctx = types.SimpleNamespace(message_delivery=d, message_processor=mp or _MP(),
                                 adapter_mgr=None, provider_mgr=None)
-    plugin = main_mod.AcceleratorPlugin(ctx, {})
+    plugin = main_mod.AcceleratorPlugin(ctx, cfg or {})
     plugin._install_early_sent_strip()
     return plugin, d
 
@@ -206,9 +210,19 @@ async def main():
     _EmptyTag.calls = 0
     seg_empty = "<msg><nothing>x</nothing></msg>"
     ok2 = await plugin2._emit_segment(seg_empty, sctx2)
-    check("★ 产不出元素的段：不算交付（不记账）",
-          ok2 is False and not (plugin2._sent_ledger.get(plugin2._ckey(SID, "e2")) or []),
+    # v1.1.0 起：段内标签"只做副作用、不产出元素" ⇒ 视为已消费（防标签执行两遍）。
+    check("★ 产不出元素的标签段：视为已消费（防副作用跑两遍）",
+          ok2 is True and bool(plugin2._sent_ledger.get(plugin2._ckey(SID, "e2"))),
           f"delivered={ok2}")
+
+    # 2a-旧. 关掉开关 ⇒ 回到旧行为（交回框架重试）
+    plugin2b, d2b = _mk_plugin(cfg={"section_stream": {"consume_tag_segments": False}})
+    ev2b = types.SimpleNamespace(sid=SID, event_id="e2b")
+    sctx2b = main_mod.SendCtx(SID, ev2b, _tagset())
+    ok2b = await plugin2b._emit_segment("<msg><nothing>x</nothing></msg>", sctx2b)
+    check("★ 关闭开关：产不出元素的段不算交付（旧行为，可回退）",
+          ok2b is False and not (plugin2b._sent_ledger.get(plugin2b._ckey(SID, "e2b")) or []),
+          f"delivered={ok2b}")
 
     # 2b. 自定义标签在 acc 那遍抛异常
     plugin3, d3 = _mk_plugin()
@@ -223,8 +237,9 @@ async def main():
     ev4 = types.SimpleNamespace(sid=SID, event_id="e4")
     sctx4 = main_mod.SendCtx(SID, ev4, _tagset())
     ok4 = await plugin4._emit_segment("<msg><notice>重要通知</notice></msg>", sctx4)
-    check("★ root 级标签：交回框架执行（不记账、不剥离）",
-          ok4 is False and not (plugin4._sent_ledger.get(plugin4._ckey(SID, "e4")) or []))
+    # <msg> **内部**的 root 级标签：框架那遍同样只调 handle()、不产出元素 ⇒ 消费是等价行为。
+    check("★ <msg> 内的 root 级标签（无产出）：同样视为已消费",
+          ok4 is True and bool(plugin4._sent_ledger.get(plugin4._ckey(SID, "e4"))))
 
     # 2d. 一段多条链、中途发送失败
     plugin5, d5 = _mk_plugin(mp=_MP(fail_on_call=2))
