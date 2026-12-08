@@ -277,6 +277,32 @@ async def main():
     )
     check("关闭开关：交回框架（旧行为，可回退）", ok4 is False, f"delivered={ok4}")
 
+    # ── 4b) message_id 对位：文字段有真 ID，被消费的标签段留空位 ──
+    plugin7, ctx7 = _mk_plugin()
+    ev7 = _Event(sid="qq:dm:align")
+    ts7, _c7, _ = _build_tags()
+    sctx7 = main_mod.SendCtx("qq:dm:align", ev7, ts7)
+    full = ("<msg><text>来了来了</text></msg>"
+            "<msg><sticker_plus>调皮</sticker_plus></msg>")
+    await plugin7._emit_segment("<msg><text>来了来了</text></msg>", sctx7)
+    await plugin7._emit_segment("<msg><sticker_plus>调皮</sticker_plus></msg>", sctx7)
+    k7 = plugin7._ckey("qq:dm:align", ev7.event_id)
+    early = list(plugin7._early_results.get(k7) or [])
+    check("两段都进台账（文字已发 + 标签已消费）",
+          len(plugin7._sent_ledger.get(k7) or []) == 2, str(plugin7._sent_ledger))
+    ids = []
+    try:
+        combined = [KiraIMSentResult(message_id="M1", ok=True)] + early[1:]
+        _out = MessageDeliveryService.add_message_ids(full, combined)
+        import xml.etree.ElementTree as _ET
+        root = _ET.fromstring("<root>" + _out + "</root>")
+        ids = [m.get("message_id", None) for m in root.findall("msg")]
+    except Exception as exc:  # noqa: BLE001
+        check("message_id 对位", False, repr(exc))
+    if ids:
+        check("★ message_id 对位：文字段有 ID，被消费段留空",
+              ids == ["M1", ""], str(ids))
+
     # ── 5) 纯文本 / 空 msg 不受影响 ──
     plugin5, ctx5 = _mk_plugin()
     event5 = _Event(sid="qq:dm:plain")
