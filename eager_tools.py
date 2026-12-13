@@ -573,6 +573,7 @@ async def execute_tools_with_eager(
     config: Any,
     on_tool_call: Any = None,
     on_tool_result: Any = None,
+    on_tool_update: Any = None,
     should_stop: Any = None,
 ) -> None:
     """带 eager 结果的 execute_tools 实现。
@@ -653,6 +654,10 @@ async def execute_tools_with_eager(
 
     entries = [_entry(idx, tc) for idx, tc in enumerate(calls)]
 
+    #: 本轮真正"失败"的 tool_call_id（超时 / 抛异常 / 未实现）。
+    #   ★ 用**执行路径**判定，不靠结果文本猜（工具正文以 "Error" 开头是合法内容）。
+    failed_ids: set = set()
+
     async def _invoke_normal(entry: dict) -> Any:
         name = entry.get("name")
         try:
@@ -663,10 +668,12 @@ async def execute_tools_with_eager(
         except asyncio.TimeoutError:
             msg = f"Error: Tool '{name}' timed out after {timeout}s"
             _log_tool_error(msg)
+            failed_ids.add(entry.get("id"))
             return ToolResult(text=msg)
         except Exception as exc:  # noqa: BLE001
             msg = f"Error: Failed to call tool '{name}': {exc}"
             _log_tool_error(msg)
+            failed_ids.add(entry.get("id"))
             return ToolResult(text=msg)
 
     async def _result_for(entry: dict) -> Any:
@@ -675,6 +682,7 @@ async def execute_tools_with_eager(
             return await _await_record(entry["rec"])
         if kind == "missing":
             _log_tool_missing(entry.get("name"))
+            failed_ids.add(entry.get("id"))
             return ToolResult(text=f"Error: Tool {entry['name']} not implemented")
         if kind == "limit":
             warn = (
@@ -710,11 +718,24 @@ async def execute_tools_with_eager(
     except Exception:  # noqa: BLE001
         use_parallel = False
 
+    async def _update(call_id, status):
+        """3.5.0 的工具状态回调；None 时零开销，异常不影响执行。"""
+        if on_tool_update is None or call_id is None:
+            return
+        try:
+            await on_tool_update(call_id, status)
+        except Exception:  # noqa: BLE001
+            logger.debug("[accel] on_tool_update 回调异常（忽略）", exc_info=True)
+
+    def _failed(entry: dict, result: Any) -> bool:
+        return entry.get("id") in failed_ids
+
     if not use_parallel:
         # 串行：结果顺序、钩子顺序与框架逐行一致。
         for entry in entries:
             if should_stop is not None and should_stop():
                 return
+            await _update(entry.get("id"), "running")
             if entry["kind"] == "limit":
                 warn = (
                     f"Tool call limit exceeded: maximum {max_calls} tool calls per turn, "
@@ -729,6 +750,7 @@ async def execute_tools_with_eager(
                         "content": truncate_tool_output(warn, max_out),
                     }
                 )
+                await _update(entry.get("id"), "skipped")
                 continue
             if entry["kind"] == "normal":
                 # 与框架一致：参数日志在 ON_TOOL_CALL 之前（记录模型原始参数）
@@ -745,6 +767,8 @@ async def execute_tools_with_eager(
                         logger.exception(
                             "Tool call hook failed for '%s'", entry.get("name")
                         )
+                        # 与框架一致：钩子抛错也算这一 call 失败（状态 error）
+                        failed_ids.add(entry.get("id"))
                         call_ctx.set_result(
                             ToolResult(
                                 text=f"Tool call hook failed for '{entry['name']}': {exc}"
@@ -761,12 +785,14 @@ async def execute_tools_with_eager(
             if on_tool_result is not None and not await on_tool_result(result):
                 return
             await _append_result(entry, result)
+            await _update(entry.get("id"), "error" if _failed(entry, result) else "complete")
         return
 
     # 并行：阶段一 on_tool_call 串行按序；阶段二只并行"调用"；阶段三按序写回。
     for entry in entries:
         if should_stop is not None and should_stop():
             return
+        await _update(entry.get("id"), "running")
         if entry["kind"] != "normal":
             continue
         _log_tool_args(entry.get("name"), entry["args"])
@@ -780,6 +806,7 @@ async def execute_tools_with_eager(
                 await on_tool_call(call_ctx)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Tool call hook failed for '%s'", entry.get("name"))
+                failed_ids.add(entry.get("id"))
                 call_ctx.set_result(
                     ToolResult(
                         text=f"Tool call hook failed for '{entry['name']}': {exc}"
@@ -812,9 +839,11 @@ async def execute_tools_with_eager(
                     "content": truncate_tool_output(warn, max_out),
                 }
             )
+            await _update(entry.get("id"), "skipped")
             continue
         if not isinstance(result, ToolResult):
             result = ToolResult(str(result))
         if on_tool_result is not None and not await on_tool_result(result):
             return
         await _append_result(entry, result)
+        await _update(entry.get("id"), "error" if _failed(entry, result) else "complete")

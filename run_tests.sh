@@ -9,6 +9,10 @@
 set -e
 cd "$(dirname "$0")"
 
+# 框架的日志会写 <cwd>/data/log.log —— 全新 clone 里没有这个目录，
+# 多个套件会以 FileNotFoundError 假红。这里补上（幂等，不影响部署目录）。
+[ -d data ] || mkdir -p data
+
 echo "════ KiraAI 提速器 · 全量自检 ════"
 fail=0
 RAN=""
@@ -108,6 +112,9 @@ run "★★故障转移不重复（failover）" tests/test_failover_no_dup.py
 run "★★★插件接管识别（防重复发送）" tests/test_plugin_takeover.py
 run "★★交回护栏（root动作/stop）" tests/test_handback_guards.py
 run "★★★世代兼容（事件系统解析）" tests/test_core_compat.py
+run "★★★3.5.0 用量形态（TokenUsage）" tests/test_core350_usage_shape.py
+run "★★★3.5.0 工具状态回调顺序" tests/test_core350_tool_status.py
+run "★★★3.5.0 请求只读（缓存前缀零影响）" tests/test_core350_cache_invariance.py
 run "★★真实广播（handler 被调用）" tests/test_broadcast_e2e.py
 run "★★★挂载链路（真跑 initialize）" tests/test_attach_full_e2e.py
 

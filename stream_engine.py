@@ -317,7 +317,9 @@ class StreamEngine:
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_acc: dict[int, dict] = {}
-        usage: dict | None = None
+        # 3.4 及以前是 dict；3.5.0 起是 core.provider.TokenUsage（frozen dataclass）。
+        # 这里只当"不透明快照"存着，取值统一走 _usage_values()，两代都不炸。
+        usage: Any = None
         saw_tool_call = False
 
         emitter = (SegmentEmitter(hold_sticker=self.hold_sticker)
@@ -441,9 +443,10 @@ class StreamEngine:
                 "function": {"name": a["name"], "arguments": a["arguments"]},
             })
         if usage:
-            resp.input_tokens = usage.get("input_tokens")
-            resp.output_tokens = usage.get("output_tokens")
-            resp.cached_tokens = usage.get("cached_tokens")
+            in_tokens, out_tokens, cached_tokens = _usage_values(usage)
+            resp.input_tokens = in_tokens
+            resp.output_tokens = out_tokens
+            resp.cached_tokens = cached_tokens
         resp.time_consumed = round(time.perf_counter() - started, 2)
 
         # ★ 兼容性关键：**不改写 resp.text_response**
@@ -532,6 +535,31 @@ class _RecursionGuard(Exception):
 
 class _NoStreamSupport(Exception):
     """该 client 没有 chat_stream。"""
+
+
+def _usage_values(usage: Any) -> tuple[Any, Any, Any]:
+    """把两代 token 用量形态归一成 (input, output, cached)。
+
+    3.4 及以前：``LLMStreamChunk.usage`` 是 dict（键为 input_tokens/output_tokens/
+    cached_tokens）。
+    3.5.0 起：是 ``core.provider.TokenUsage``（frozen dataclass，同名字段），并且
+    框架会在流结束后补发一个 usage 快照 chunk。
+
+    这里只做**只读兼容**：不构造新对象、不改框架数据，任一形态都按字段取。
+    """
+    if usage is None:
+        return None, None, None
+    if isinstance(usage, dict):
+        return (
+            usage.get("input_tokens"),
+            usage.get("output_tokens"),
+            usage.get("cached_tokens"),
+        )
+    return (
+        getattr(usage, "input_tokens", None),
+        getattr(usage, "output_tokens", None),
+        getattr(usage, "cached_tokens", None),
+    )
 
 
 def _absorb(chunk, text_parts, reasoning_parts, tool_acc) -> None:

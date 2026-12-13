@@ -2529,15 +2529,25 @@ class AcceleratorPlugin(BasePlugin):
         def factory(original):
             async def execute_tools(self, resp, tool_set=None, *, config,
                                     on_tool_call=None, on_tool_result=None,
-                                    should_stop=None, **kwargs):
+                                    on_tool_update=None, should_stop=None,
+                                    **kwargs):
                 # 只接管 IM 执行器（带 event 的那种）；记忆整理/JEV 等后台调用原样交回
-                # ★ 未来框架加了新参数（**kwargs 非空）⇒ 不并行、原样交回，
+                # ★ 3.5.0 起框架给原生 subagent 传 `on_tool_update`（工具状态回调）。
+                #   它是**已知语义**，必须显式接住并原样透传，否则会落进下面的
+                #   "未知参数"守卫 ⇒ 整条 subagent 走回原实现 ⇒ 已提前执行过的工具
+                #   被框架再执行一遍（重复副作用，用户实测 calls=2）。
+                # ★ 其余未知参数（**kwargs 非空）仍然不并行、原样交回，
                 #   宁可少一次提速，也不能把新语义吃掉（S7b 守卫）。
+                # 3.5.0 才有 on_tool_update；旧核心不接受这个关键字 ⇒ 仅在非空时传，
+                # 这样同一份代码在 3.4.x / 3.5.x 都能原样交回。
+                _passthru = (
+                    {} if on_tool_update is None else {"on_tool_update": on_tool_update}
+                )
                 if kwargs or not isinstance(self, IMToolExecutor):
                     return await original(
                         self, resp, tool_set, config=config,
                         on_tool_call=on_tool_call, on_tool_result=on_tool_result,
-                        should_stop=should_stop, **kwargs)
+                        should_stop=should_stop, **_passthru, **kwargs)
 
                 # 异步流式工具调用（best-effort）：
                 # 只有本实例挂上的 eager 结果才接管；否则保持原路径。
@@ -2547,6 +2557,7 @@ class AcceleratorPlugin(BasePlugin):
                     await execute_tools_with_eager(
                         plugin, self, resp, tool_set, config=config,
                         on_tool_call=on_tool_call, on_tool_result=on_tool_result,
+                        on_tool_update=on_tool_update,
                         should_stop=should_stop)
                     return
 
@@ -2558,7 +2569,7 @@ class AcceleratorPlugin(BasePlugin):
                     return await original(
                         self, resp, tool_set, config=config,
                         on_tool_call=on_tool_call, on_tool_result=on_tool_result,
-                        should_stop=should_stop, **kwargs)
+                        should_stop=should_stop, **_passthru, **kwargs)
 
                 plugin._stats["parallel_batches"] = plugin._stats.get("parallel_batches", 0) + 1
                 logger.info("[accel] 同轮工具并行：%s", reason)
@@ -2576,6 +2587,22 @@ class AcceleratorPlugin(BasePlugin):
                 import asyncio as _a
                 from asyncio import wait_for, TimeoutError as AsyncTimeoutError
 
+                async def _update(call_id, status):
+                    """3.5.0 的工具状态回调（subagent 前端展示用）。
+
+                    框架语义：每个 call 先 running，结束后 complete/error，
+                    超限的叫 skipped。这里按**同样的顺序**发（阶段一 running、
+                    阶段三收尾），只是执行本身被并行化了。
+                    回调异常绝不影响工具执行。
+                    """
+                    if on_tool_update is None or call_id is None:
+                        return
+                    try:
+                        await on_tool_update(call_id, status)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("[accel] on_tool_update 回调异常（忽略）",
+                                     exc_info=True)
+
                 # ── 阶段一：执行前逻辑，串行且按序（与框架一致）──
                 entries = []
                 for idx, tool_call in enumerate(calls):
@@ -2584,6 +2611,7 @@ class AcceleratorPlugin(BasePlugin):
                     fn = tool_call.get("function") or {}
                     name = fn.get("name")
                     tool_call_id = tool_call.get("id")
+                    await _update(tool_call_id, "running")
 
                     if idx >= max_calls:
                         entries.append({"kind": "limit", "id": tool_call_id, "name": name})
@@ -2608,17 +2636,21 @@ class AcceleratorPlugin(BasePlugin):
                     tool_inst = tool_set.get(name)
                     call_ctx = ToolCallContext(
                         tool_call_id=tool_call_id, tool=tool_inst, arguments=args)
+                    hook_failed = False
                     if on_tool_call is not None:
                         try:
                             await on_tool_call(call_ctx)
                         except Exception as e:  # noqa: BLE001
                             _te_mod.tool_logger.exception(f"Tool call hook failed for '{name}'")
+                            # 与框架一致：钩子自身抛错也算这一 call 失败（状态 error）
+                            hook_failed = True
                             call_ctx.set_result(
                                 ToolResult(text=f"Tool call hook failed for '{name}': {e}"))
                     if should_stop is not None and should_stop():
                         return
                     entries.append({"kind": "call", "id": tool_call_id, "name": name,
-                                    "ctx": call_ctx, "tool": tool_inst})
+                                    "ctx": call_ctx, "tool": tool_inst,
+                                    "failed": hook_failed})
 
                 # ── 阶段二：并发执行（只有这一层并行）──
                 async def run_one(entry):
@@ -2656,18 +2688,27 @@ class AcceleratorPlugin(BasePlugin):
                             "content": (truncate_tool_output(warn_msg, max_out)
                                         if truncate_tool_output else warn_msg),
                         })
+                        await _update(entry["id"], "skipped")
                         continue
 
                     if should_stop is not None and should_stop():
                         return
 
+                    failed = bool(entry.get("failed"))
                     if entry["kind"] == "missing":
+                        failed = True
                         result = {"error": f"Tool {entry['name']} not implemented"}
                         _te_mod.tool_logger.error(
                             f"Tool {entry['name']} not implemented")
                     else:
                         # 顺序与 call_entries 严格一致 ⇒ 结果不会串位
                         result = next(result_iter)
+                        # ★ 不能覆盖前面记下的"钩子失败"：两者取或
+                        failed = failed or (
+                            isinstance(result, dict) and "error" in result)
+                        # 预置结果（钩子给的答复/拒绝）不算失败
+                        if entry["ctx"].result is not None:
+                            failed = bool(entry.get("failed"))
 
                     tool_result_obj = (result if isinstance(result, ToolResult)
                                        else ToolResult(str(result)))
@@ -2684,6 +2725,7 @@ class AcceleratorPlugin(BasePlugin):
                         "role": "tool", "tool_call_id": entry["id"],
                         "name": entry["name"], "content": content,
                     })
+                    await _update(entry["id"], "error" if failed else "complete")
             # ★ 同上：工具已执行过 ⇒ 出错不回落重跑
             return mark_side_effects(execute_tools)
 
