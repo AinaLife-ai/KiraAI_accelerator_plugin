@@ -9,6 +9,10 @@
 set -e
 cd "$(dirname "$0")"
 
+# 框架的日志会写 <cwd>/data/log.log —— 全新 clone 里没有这个目录，
+# 多个套件会以 FileNotFoundError 假红。这里补上（幂等，不影响部署目录）。
+[ -d data ] || mkdir -p data
+
 echo "════ KiraAI 提速器 · 全量自检 ════"
 fail=0
 RAN=""
