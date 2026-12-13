@@ -24,7 +24,7 @@
 
 ## 装什么、怎么装
 
-> **兼容性**：KiraAI **3.2.0+**（含 3.3、3.4.0、3.4.1、**3.4.2**；兼容判断走特征识别，不绑版本号）。
+> **兼容性**：KiraAI **3.2.0+**（含 3.3、3.4.0、3.4.1、3.4.2、**3.5.0**；兼容判断走特征识别，不绑版本号）。
 > 测试：`sh run_tests.sh` 跑当前 `KIRA_FW`；`sh run_matrix.sh <框架目录...>` 用**同一套测试**跑多版本，任何 `[SKIP]` / 失败都不算绿。
 > **3.x 兼容要点**（细节都在下面的更新日志里）：
 > · 接管框架的每个方法都**原样透传** `*args/**kwargs`，框架加参数不会让发送失败；
@@ -413,6 +413,19 @@ A：把你的图（webp/jpg/png）丢进 `wallpapers/` 目录，面板里就会�
 <summary><b>📜 更新日志</b>（点击展开）</summary>
 
 > 只记「改了什么 / 为什么」。更早的逐版本细节见 GitHub 提交历史。
+
+### 1.1.4
+
+- **兼容 KiraAI 3.5.0 的流式用量新形态**：`LLMStreamChunk.usage` 从 dict 变成
+  `core.provider.TokenUsage`（frozen dataclass），并且流结束后会补发一个只带用量的快照 chunk。
+  旧代码 `usage.get(...)` 在 3.5.0 上直接 `AttributeError` ⇒ 整轮回落非流式（提速静默失效）。
+  现在两代形态都按字段读取，且只读不改（`tests/test_core350_usage_shape.py`）。
+- **兼容 subagent 的 `on_tool_update` 回调**：3.5.0 给 `ToolExecutor.execute_tools` 新增
+  `on_tool_update` 参数。旧版把它当成"未知参数" ⇒ 整条子代理路径交回原实现 ⇒
+  已被本插件提前执行过的工具被框架**再执行一遍**（`calls=2`，重复副作用）。
+  现在显式接住并原样透传，并行路径也按框架同样的顺序补发 running/skipped/complete/error；
+  旧核心没有这个参数时**不传**，3.4.x 行为逐字节不变。
+- 全套自检在 **3.4.2 / 3.5.0 双版本**上均为全绿（`KIRA_FW=<框架目录> sh run_tests.sh`）。
 
 ### 1.1.3
 
