@@ -2636,17 +2636,21 @@ class AcceleratorPlugin(BasePlugin):
                     tool_inst = tool_set.get(name)
                     call_ctx = ToolCallContext(
                         tool_call_id=tool_call_id, tool=tool_inst, arguments=args)
+                    hook_failed = False
                     if on_tool_call is not None:
                         try:
                             await on_tool_call(call_ctx)
                         except Exception as e:  # noqa: BLE001
                             _te_mod.tool_logger.exception(f"Tool call hook failed for '{name}'")
+                            # 与框架一致：钩子自身抛错也算这一 call 失败（状态 error）
+                            hook_failed = True
                             call_ctx.set_result(
                                 ToolResult(text=f"Tool call hook failed for '{name}': {e}"))
                     if should_stop is not None and should_stop():
                         return
                     entries.append({"kind": "call", "id": tool_call_id, "name": name,
-                                    "ctx": call_ctx, "tool": tool_inst})
+                                    "ctx": call_ctx, "tool": tool_inst,
+                                    "failed": hook_failed})
 
                 # ── 阶段二：并发执行（只有这一层并行）──
                 async def run_one(entry):
@@ -2690,7 +2694,7 @@ class AcceleratorPlugin(BasePlugin):
                     if should_stop is not None and should_stop():
                         return
 
-                    failed = False
+                    failed = bool(entry.get("failed"))
                     if entry["kind"] == "missing":
                         failed = True
                         result = {"error": f"Tool {entry['name']} not implemented"}
@@ -2699,7 +2703,12 @@ class AcceleratorPlugin(BasePlugin):
                     else:
                         # 顺序与 call_entries 严格一致 ⇒ 结果不会串位
                         result = next(result_iter)
-                        failed = isinstance(result, dict) and "error" in result
+                        # ★ 不能覆盖前面记下的"钩子失败"：两者取或
+                        failed = failed or (
+                            isinstance(result, dict) and "error" in result)
+                        # 预置结果（钩子给的答复/拒绝）不算失败
+                        if entry["ctx"].result is not None:
+                            failed = bool(entry.get("failed"))
 
                     tool_result_obj = (result if isinstance(result, ToolResult)
                                        else ToolResult(str(result)))

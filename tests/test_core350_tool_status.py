@@ -174,6 +174,30 @@ def main():
           tools2[0].calls == 1 and tools2[1].calls == 1 and len(resp2.tool_results) == 2,
           f"a={tools2[0].calls} b={tools2[1].calls} results={len(resp2.tool_results)}")
 
+    # 2b) on_tool_call 抛错 ⇒ 该 call 也算 error（与框架一致）
+    events.clear()
+
+    async def bad_hook(ctx):
+        raise RuntimeError("hook boom")
+
+    tools2b = [Tool("a", ok), Tool("b", ok)]
+
+    async def run_with_hook():
+        resp = LLMResponse("")
+        resp.tool_calls = [tc(0, "a"), tc(1, "b")]
+        ts = ToolSet()
+        for t in tools2b:
+            ts.add(t)
+        cfg = ToolExecutionConfig(max_tool_calls_per_step=5, tool_call_timeout=1,
+                                  max_tool_output_tokens=2000)
+        await FakeIM().execute_tools(resp, ts, config=cfg,
+                                     on_tool_call=bad_hook, on_tool_update=recorder)
+        return resp
+
+    asyncio.run(run_with_hook())
+    check("钩子抛错 ⇒ 该 call 状态 error",
+          ("call_0", "error") in events and ("call_1", "error") in events, events)
+
     # 3) 不传回调 ⇒ 与旧行为完全一致（结果、顺序）
     tools3 = [Tool("a", ok)]
     resp3 = asyncio.run(run(FakeIM(), [tc(0, "a"), tc(1, "a")], tools3))

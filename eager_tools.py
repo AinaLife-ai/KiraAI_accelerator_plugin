@@ -767,6 +767,8 @@ async def execute_tools_with_eager(
                         logger.exception(
                             "Tool call hook failed for '%s'", entry.get("name")
                         )
+                        # 与框架一致：钩子抛错也算这一 call 失败（状态 error）
+                        failed_ids.add(entry.get("id"))
                         call_ctx.set_result(
                             ToolResult(
                                 text=f"Tool call hook failed for '{entry['name']}': {exc}"
@@ -804,6 +806,7 @@ async def execute_tools_with_eager(
                 await on_tool_call(call_ctx)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Tool call hook failed for '%s'", entry.get("name"))
+                failed_ids.add(entry.get("id"))
                 call_ctx.set_result(
                     ToolResult(
                         text=f"Tool call hook failed for '{entry['name']}': {exc}"
