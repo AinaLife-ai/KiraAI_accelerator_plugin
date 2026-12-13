@@ -35,7 +35,7 @@ sys.path.insert(0, FW)
 try:
     from core.agent.config import ToolExecutionConfig            # noqa: E402
     from core.agent.im_tool_executor import IMToolExecutor       # noqa: E402
-    from core.agent.tool import ToolResult, ToolSet              # noqa: E402
+    from core.agent.tool import ToolSet                         # noqa: E402
     from core.agent.tool_executor import ToolExecutor            # noqa: E402
     from core.provider.llm_model import LLMResponse              # noqa: E402
     from core.utils.tool_utils import BaseTool                   # noqa: E402
@@ -121,8 +121,10 @@ def build_plugin():
 def main():
     print(f"框架是否有 on_tool_update：{HAS_UPDATE}")
     plugin = build_plugin()
+    ORIGINAL = ToolExecutor.execute_tools
     install(plugin, parallel=True)
     PATCHED = ToolExecutor.execute_tools
+    check("接管已安装到 ToolExecutor.execute_tools", PATCHED is not ORIGINAL)
 
     async def ok():
         return "fine"
