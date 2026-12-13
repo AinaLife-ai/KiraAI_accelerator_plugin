@@ -31,7 +31,12 @@ if _FW and os.path.isdir(os.path.join(_FW, "core")):
     sys.path.insert(0, _FW)
     Path(__file__).resolve().parent.parent.joinpath("data").mkdir(exist_ok=True)
 
-from _env import load  # noqa: E402
+from _env import load, skip  # noqa: E402
+
+# stream_engine 顶层 import core.provider.llm_model ⇒ 没有框架源码时直接跳过，
+# 与其它集成测试保持同一约定（[SKIP] 不算失败）。
+if _FW is None or not os.path.isdir(os.path.join(_FW, "core")):
+    skip("需要 KiraAI 框架源码（设 KIRA_FW=/path/to/KiraAI）")
 
 engine = load("stream_engine")
 
