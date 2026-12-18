@@ -291,7 +291,7 @@ async def main() -> None:
     #   即使配置写成 true 也不生效（面板上该开关也是置灰的）。
     check("★ 待验证功能被锁死：配置 true 也不接管 _save_memory",
           SM._save_memory is orig_save)
-    check("_build_client 已被包装", CC._build_client is not orig_build)
+    check("_build_client 未被接管（SDK 生命周期交回框架）", CC._build_client is orig_build)
     health = {h["name"]: h for h in plugin.patches.health()}
     check("接管点 stream_engine 生效", health.get("stream_engine", {}).get("active"))
     check("健康快照含熔断三态字段",
@@ -299,7 +299,7 @@ async def main() -> None:
           "cooldown_remaining" in health.get("stream_engine", {}) and
           "recovered_count" in health.get("stream_engine", {}))
     check("初始状态为 CLOSED", health.get("stream_engine", {}).get("state") == "closed")
-    check("接管点 reuse_http_client 生效", health.get("reuse_http_client", {}).get("active"))
+    check("接管点不含已移除的 reuse_http_client", "reuse_http_client" not in health)
     # ★ 思考注入现在挂**三个**点（OpenAI 兼容系 / DeepSeek / Anthropic）——
     #   只挂第一个会让 DeepSeek、Anthropic 用户的自动思考完全失效（实测过）。
     #   客户端的 SDK 不一定都装了，所以断言"至少挂上 ≥1 个"，并逐个列出。

@@ -67,7 +67,7 @@ cc = importlib.import_module("kira_accelerator.core_compat")
 ACC = None
 for n in dir(main_mod):
     o = getattr(main_mod, n)
-    if isinstance(o, type) and hasattr(o, "_install_client_cache"):
+    if isinstance(o, type) and hasattr(o, "_install_stream_engine") and o.__name__ == "AcceleratorPlugin":
         ACC = o
         break
 check("找到插件类", ACC is not None)
@@ -132,7 +132,7 @@ async def main():
     print("\n[2] 接管点集合：每个功能都必须**真的装上**（不是只看配置开关）")
     installed = set(names)
 
-    expected = {"reuse_http_client", "stream_engine"}
+    expected = {"stream_engine"}
     if plugin.force_stream or plugin.early_send:
         expected.add("early_sent_dedupe_delivery" if GEN != "2" else "early_sent_strip")
     if plugin._tool_gate.enabled or getattr(plugin, "_eager_enabled", False):
@@ -164,7 +164,8 @@ async def main():
     if plugin.thinking_enabled:
         check("F-思考：三处注入点都装上了（开关注入真的生效）",
               all(f"auto_thinking:{k}" in installed for k in think_targets), f"{think_targets}")
-    check("F1 客户端复用已装", "reuse_http_client" in installed, str(sorted(installed)))
+    check("F1 不再接管 _build_client（SDK 生命周期交回框架）",
+          not hasattr(plugin, "_install_client_cache"), str(sorted(installed)))
     if plugin.force_stream or plugin.early_send:
         hs = "early_sent_dedupe_delivery" if GEN != "2" else "early_sent_strip"
         check(f"F2 ★ 抢发去重接管点已装（{hs}）", hs in installed, str(sorted(installed)))

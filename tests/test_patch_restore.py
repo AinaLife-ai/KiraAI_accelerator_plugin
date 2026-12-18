@@ -5,8 +5,7 @@
   热重载后越包越厚（同一个方法被包好几层）、或者插件卸载了行为还在。
   这是这类插件最难排查的故障，所以逐个接管点用**函数对象身份**来验。
 
-覆盖全部 7 个接管点：
-  reuse_http_client      OpenAICompatibleLLMClient._build_client
+覆盖全部 6 个接管点（v1.2.0 起不再缓存 SDK，_build_client 不再被接管）：
   stream_engine          ProviderManager.get_model_client
   auto_thinking:openai   OpenAICompatibleLLMClient._build_request_kwargs
   auto_thinking:deepseek DeepSeekLLMClient._build_request_kwargs
@@ -61,7 +60,6 @@ def same_fn(a, b) -> bool:
     return wa is not None and wa is wb
 
 TARGETS = [
-    ("reuse_http_client", mc.OpenAICompatibleLLMClient, "_build_client"),
     ("stream_engine", ProviderManager, "get_model_client"),
     ("auto_thinking:openai", mc.OpenAICompatibleLLMClient, "_build_request_kwargs"),
 ]
@@ -140,9 +138,7 @@ async def main():
     plugin.early_send = True
     plugin.thinking_enabled = True
     plugin.normalize_empty_content = True
-    plugin.takeover_build_client = True
     plugin._proxy_cache = {}
-    plugin._client_cache = {}
     plugin._resp_by_sid = {}
     plugin._last_seg_ts = {}
     plugin._tool_gate.enabled = True
@@ -150,7 +146,6 @@ async def main():
 
     import core.agent.func_tool_manager as ftm
     import core.message_manager as mm
-    plugin._install_client_cache()
     plugin._install_stream_engine()
     plugin._install_request_hook()
     plugin._install_early_sent_strip()
@@ -176,7 +171,6 @@ async def main():
 
     print("\n2) 幂等：重复安装不该再包一层")
     before_again = snapshot()
-    plugin._install_client_cache()
     plugin._install_stream_engine()
     plugin._install_request_hook()
     plugin._install_early_sent_strip()
@@ -198,12 +192,9 @@ async def main():
     for i in range(3):
         p2 = main_mod.AcceleratorPlugin(ctx=make_ctx(), cfg={})
         p2._proxy_cache = {}
-        p2._client_cache = {}
         p2._resp_by_sid = {}
         p2._last_seg_ts = {}
-        p2.takeover_build_client = True
         p2._tool_gate.enabled = True
-        p2._install_client_cache()
         p2._install_stream_engine()
         p2._install_request_hook()
         p2._install_early_sent_strip()
@@ -215,7 +206,7 @@ async def main():
 
     print("\n5) 别人改过的就不碰（安全边界）")
     # 模拟：某个接管点被第三方替换过 ⇒ 卸载时不该把我们不认识的东西覆盖掉
-    label, cls, attr = TARGETS[1]
+    label, cls, attr = TARGETS[0]
     ours = getattr(cls, attr)
     sentinel = lambda *a, **k: None          # noqa: E731
     setattr(cls, attr, sentinel)
@@ -229,28 +220,24 @@ async def main():
     # 场景：A 装好补丁但 terminate 抛异常/被跳过 ⇒ 补丁留着；
     # 框架随后初始化 B。若 B 不"认领"，就再也没人能还原这个补丁
     # —— 表现为"插件关了行为还在"，且毫无报错。
-    key = ("reuse_http_client", id(mc.OpenAICompatibleLLMClient), "_build_client")
+    key = ("stream_engine", id(ProviderManager), "get_model_client")
     orig0 = orig[key]
-    setattr(mc.OpenAICompatibleLLMClient, "_build_client", orig0)   # 从干净状态开始
+    setattr(ProviderManager, "get_model_client", orig0)   # 从干净状态开始
 
     A = main_mod.AcceleratorPlugin(ctx=make_ctx(), cfg={})
-    A._client_cache = {}
-    A.takeover_build_client = True
-    A._install_client_cache()
-    check("A 装上补丁", mc.OpenAICompatibleLLMClient._build_client is not orig0)
+    A._install_stream_engine()
+    check("A 装上补丁", ProviderManager.get_model_client is not orig0)
 
     B = main_mod.AcceleratorPlugin(ctx=make_ctx(), cfg={})
-    B._client_cache = {}
-    B.takeover_build_client = True
-    B._install_client_cache()          # 幂等 ⇒ 应当"认领"而不是无视
+    B._install_stream_engine()          # 幂等 ⇒ 应当"认领"而不是无视
     check("★ B 认领了已有补丁（登记进自己的 registry）", len(B.patches._handles) >= 1,
           f"{len(B.patches._handles)} 个")
 
     await B.terminate()
     check("★★ B 的 terminate 能把 A 留下的补丁还原掉",
-          mc.OpenAICompatibleLLMClient._build_client is orig0,
-          f"当前={'已还原' if mc.OpenAICompatibleLLMClient._build_client is orig0 else '仍是补丁'}")
-    check("现场干净", not getattr(mc.OpenAICompatibleLLMClient._build_client, "__kira_accel__", False))
+          ProviderManager.get_model_client is orig0,
+          f"当前={'已还原' if ProviderManager.get_model_client is orig0 else '仍是补丁'}")
+    check("现场干净", not getattr(ProviderManager.get_model_client, "__kira_accel__", False))
 
     print("\n" + "=" * 58)
     print(f"通过 {len(PASS)}  失败 {len(FAIL)}")

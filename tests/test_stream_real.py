@@ -153,6 +153,8 @@ async def main():
 
     print("0) 环境")
     c0 = make_client()
+    if hasattr(c0, "initialize"):
+        await c0.initialize()          # v3.5.2：直接构造的客户端需先 initialize
     check("真框架的 OpenAICompatibleLLMClient 已构造", c0 is not None, type(c0).__name__)
     check("它有 chat 与 chat_stream", hasattr(c0, "chat") and hasattr(c0, "chat_stream"))
 
@@ -175,6 +177,8 @@ async def main():
         return True
 
     client = make_client()
+    if hasattr(client, "initialize"):
+        await client.initialize()      # v3.5.2：直接构造的客户端需先 initialize
     proxy = LLMClientProxy(
         client, lambda _req=None: StreamEngine(force_stream=True, emit=emit))
     check("代理通过了 isinstance（上一轮修的）",

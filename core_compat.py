@@ -143,8 +143,8 @@ def openai_compatible_client() -> Optional[Any]:
     ★ 为什么也要集中解析（2026-10-07 实测）：这个类在两代里**也换了位置**，
     而提速器有**两处功能**挂在它上面：
 
-      * `_install_client_cache` —— HTTP 客户端复用（核心提速点之一）
-      * 思考注入（OpenAI 兼容系）
+      * 思考注入（OpenAI 兼容系）—— 仍在用该客户端类
+        （HTTP 客户端复用自 v1.2.0 起已移除，SDK 生命周期交回框架）
 
     原来两处都写 `from core.utils import model_clients`，3.0 上抛
     `ImportError: cannot import name 'model_clients' from 'core.utils'`
@@ -171,7 +171,7 @@ def openai_compatible_client() -> Optional[Any]:
 
     _logger.warning(
         "[accel] 未找到 OpenAICompatibleLLMClient（试过 %s）—— "
-        "HTTP 客户端复用与 OpenAI 系思考注入将跳过；"
+        "OpenAI 系思考注入将跳过；"
         "若核心已改名，请更新 core_compat._OPENAI_CLIENT_CANDIDATES",
         " / ".join(_OPENAI_CLIENT_CANDIDATES),
     )

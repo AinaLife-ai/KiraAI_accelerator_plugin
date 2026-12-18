@@ -78,7 +78,13 @@ class Tool(BaseTool):
 
 
 class FakeLLM:
-    model = types.SimpleNamespace(provider_name="test", model_name="native-subagent")
+    model = types.SimpleNamespace(
+        provider_name="test",
+        model_name="native-subagent",
+        metadata=types.SimpleNamespace(
+            limits=types.SimpleNamespace(context=None, input=None, output=None)
+        ),
+    )
 
     def __init__(self, tool):
         self.tool = tool
@@ -114,6 +120,8 @@ async def main():
     tool = Tool()
     ts = ToolSet(tools=[tool])
     session = Session(adapter_name="test", session_type="dm", session_id="sub")
+    # v3.5.2 subagent hooks record context_usage under session.data["subagent"].
+    session.data.setdefault("subagent", {})
     event = SubAgentEvent(session=session, agent_session=session, content="do it")
     ctx = SubAgentExecutionContext(event=event, messages=[], new_messages=[])
 

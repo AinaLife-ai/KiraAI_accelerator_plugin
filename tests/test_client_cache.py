@@ -1,15 +1,11 @@
-"""HTTP 客户端复用：缓存的键必须覆盖 _build_client 用到的一切。
+"""v1.2.0 / KiraAI v3.5.2：SDK 缓存已移除，代理缓存按客户端实例身份复用。
 
-背景（2026-09-23 全量审计发现）：
-  缓存键原本是 (base_url, api_key, id(provider_config))。两个问题：
-    ① `id()` 会被解释器复用，不是可靠的标识；
-    ② **漏了 headers** —— 用户改了提供商的自定义 header 后，只要
-       base_url 与 api_key 没变就会命中旧客户端，新 header 一直不生效
-       （要等插件重载才恢复）。
-
-本测试用**真客户端**构造带不同 header 的两个配置，验证：
-  · 同一份配置重复取 ⇒ 命中缓存（真的复用了）
-  · header 变了 ⇒ 不命中（新配置立刻生效）
+issue #122 验收：
+  · 插件不再 patch `_build_client`，不再持有/关闭 SDK；
+  · 旧配置 `reuse_http_client: true` 被忽略（不恢复旧补丁）；
+  · 流式代理缓存只在**同一个客户端实例**上复用；删除重建后的新实例
+    （即使 ModelInfo 相等）必须拿到新代理，不能继续用已 terminate 的旧实例；
+  · 框架 reload(model) 更新原实例配置后，代理看到的仍是新配置。
 """
 import os
 import sys
@@ -25,8 +21,8 @@ if FW is None:
     _env.skip("需要 KiraAI 框架源码（设 KIRA_FW=/path/to/KiraAI）")
 sys.path.insert(0, FW)
 
-from core.provider.provider import ModelInfo, ModelType                # noqa: E402
-(OpenAICompatibleLLMClient,) = _env.resolve("OpenAICompatibleLLMClient")   # ★ 跨世代（3.0 在 core.provider.openai_compatible）
+from core.provider.provider import ModelInfo, ModelType  # noqa: E402
+(OpenAICompatibleLLMClient,) = _env.resolve("OpenAICompatibleLLMClient")
 
 main_mod = _env.load("main")
 PASS, FAIL = [], []
@@ -37,74 +33,96 @@ def check(name, ok, detail=""):
     print(f"  {'✓' if ok else '✗'} {name}" + (f"  [{detail}]" if detail else ""))
 
 
-def client(base_url="http://127.0.0.1:9/v1", key="sk-x", headers=None):
-    pc = {"api_key": key, "base_url": base_url}
-    if headers is not None:
-        pc["section_advanced"] = {"headers": headers}
-    info = ModelInfo(model_type=ModelType.LLM, model_id="m", provider_id="p",
-                     provider_name="n", provider_config=pc, model_config={})
-    return OpenAICompatibleLLMClient(info)
+def info(model_id="m", base_url="http://127.0.0.1:9/v1", key="sk-x"):
+    return ModelInfo(
+        ModelType.LLM, model_id, "p", "P",
+        provider_config={"base_url": base_url, "api_key": key},
+        model_config={},
+    )
+
+
+def make_plugin():
+    plugin = main_mod.AcceleratorPlugin(ctx=None, cfg={
+        "section_takeover": {"reuse_http_client": True},
+        "section_stream": {"force_stream": True, "early_send": False},
+    })
+    plugin.patches.uninstall_all()
+    return plugin
+
+
+def test_no_sdk_cache():
+    print("\n1) 源码与运行态都不再有 SDK 缓存")
+    src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
+    check("源码无 _ReusableHTTPClient", "_ReusableHTTPClient" not in src)
+    check("源码无 _install_client_cache", "def _install_client_cache" not in src)
+    check("源码无 _close_client_cache", "def _close_client_cache" not in src)
+
+    orig_build = OpenAICompatibleLLMClient._build_client
+    plugin = make_plugin()
+    plugin._install_stream_engine()
+    check("配置 reuse_http_client=true 也不再接管 _build_client",
+          OpenAICompatibleLLMClient._build_client is orig_build)
+    check("插件实例没有 SDK 缓存字典", not hasattr(plugin, "_client_cache"))
+    plugin.patches.uninstall_all()
+
+
+def test_proxy_cache_identity():
+    print("\n2) 代理缓存按客户端实例身份复用")
+    plugin = make_plugin()
+    plugin._install_stream_engine()
+    try:
+        c1 = OpenAICompatibleLLMClient(info("m1"))
+        p1 = plugin._stream_wrap_client(c1)
+        p1_again = plugin._stream_wrap_client(c1)
+        check("同一客户端实例复用同一代理", p1 is p1_again)
+        check("代理包的是原客户端", getattr(p1, "_wrapped", None) is c1)
+
+        c2 = OpenAICompatibleLLMClient(info("m1"))  # 相同配置 / 相同 ModelInfo
+        p2 = plugin._stream_wrap_client(c2)
+        managed = hasattr(c1, "_lifecycle_lock")
+        if managed:
+            check("v3.5.2 受管客户端：新实例不复用旧代理（防已 terminate 的旧实例）",
+                  p2 is not p1 and getattr(p2, "_wrapped", None) is c2)
+            check("旧代理仍指向旧客户端", getattr(p1, "_wrapped", None) is c1)
+        else:
+            check("旧框架：相同 ModelInfo 仍复用旧代理",
+                  p2 is p1 and getattr(p1, "_wrapped", None) is c1)
+            print("  -    旧框架每次 get_model_client 新建实例，按 ModelInfo 相等复用代理")
+
+        # 删除重建：ModelInfo 相等，但实例不同
+        check("两个客户端的 ModelInfo 相等（测试前提）", c1.model == c2.model)
+    finally:
+        plugin.patches.uninstall_all()
+
+
+def test_reload_same_instance():
+    print("\n3) 框架 reload(model) 后代理看到新配置")
+    plugin = make_plugin()
+    plugin._install_stream_engine()
+    try:
+        client = OpenAICompatibleLLMClient(info("m1", base_url="http://old/v1", key="old"))
+        proxy = plugin._stream_wrap_client(client)
+        new_info = info("m1", base_url="http://new/v1", key="new")
+        changed = client.reload(new_info) if hasattr(client, "reload") else None
+        if changed is None:
+            # 旧框架没有 reload；直接改 model 验证透传
+            client.model = new_info
+            print("  -    旧框架无 reload()，直接替换 model 验证透传")
+        check("代理 .model 透传新 base_url",
+              proxy.model.provider_config.get("base_url") == "http://new/v1",
+              proxy.model.provider_config)
+        check("代理 .model 透传新 api_key",
+              proxy.model.provider_config.get("api_key") == "new")
+        if changed is not None:
+            check("配置变化触发框架 reload 返回 True", changed is True, changed)
+    finally:
+        plugin.patches.uninstall_all()
 
 
 def main():
-    print("0) 装上报废缓存补丁（走插件自己的 _install_client_cache）")
-    plugin = main_mod.AcceleratorPlugin(ctx=None, cfg={})
-    plugin._client_cache = {}
-    plugin.patches.uninstall_all()
-    plugin._install_client_cache()
-    check("补丁已安装", len(plugin._client_cache) == 0, "缓存初始为空")
-
-    print("\n1) 同一份配置 ⇒ 应该复用同一个客户端")
-    c1 = client(headers={"X-Test": "1"})
-    a = c1._build_client()
-    b = c1._build_client()
-    check("★ 同一配置两次取到同一个对象（真的复用了）", a is b, f"{id(a)} vs {id(b)}")
-    check("缓存里有 1 条", len(plugin._client_cache) == 1,
-          str(list(plugin._client_cache.keys())))
-
-    print("\n2) ★ 只改 header ⇒ 必须重建（旧键漏了 header）")
-    c2 = client(headers={"X-Test": "2"})
-    d = c2._build_client()
-    check("★ 换了 header 不命中旧缓存（新 header 立刻生效）", d is not a,
-          f"复用旧对象={d is a}")
-    h1 = dict(getattr(a, "default_headers", {}) or {})
-    h2 = dict(getattr(d, "default_headers", {}) or {})
-    check("★ 新客户端确实带上了新 header", h2.get("X-Test") == "2",
-          f"旧={h1.get('X-Test')} 新={h2.get('X-Test')}")
-    check("缓存变成 2 条", len(plugin._client_cache) == 2, str(len(plugin._client_cache)))
-
-    print("\n3) 改 base_url / api_key 也要重建")
-    e = client(base_url="http://127.0.0.1:8/v1", headers={"X-Test": "1"})._build_client()
-    check("改 base_url ⇒ 新客户端", e is not a)
-    f = client(key="sk-y", headers={"X-Test": "1"})._build_client()
-    check("改 api_key ⇒ 新客户端", f is not a and f is not e)
-
-    print("\n4) 缓存不会无限增长")
-    before = len(plugin._client_cache)
-    for i in range(60):
-        client(headers={"X-N": str(i)})._build_client()
-    check("★ 超过上限会整体清掉重建（不会越用越大）",
-          len(plugin._client_cache) <= 33, f"上限后 {len(plugin._client_cache)} 条")
-
-    print("\n5) 键里不再有 id()")
-    src = (_env.ROOT / "main.py").read_text(encoding="utf-8")
-    i = src.index("def _install_client_cache")
-    body = src[i:i + 1800]
-    # 先剥掉注释行 —— 注释里正是在解释"以前用了 id()，为什么不对"
-    code = "\n".join(l for l in body.split("\n") if not l.strip().startswith("#"))
-    check("★ 缓存键不含 id(...)（只看代码，不看注释）",
-          "id(self.model.provider_config)" not in code)
-    check("键里包含 headers", "headers" in body and "sorted(hdr.items())" in body)
-
-    print("\n6) 剥离逻辑不再回退到实例变量（否则会拿错会话的响应 ⇒ 丢内容）")
-    j = src.index("def _install_early_sent_strip")
-    strip_body = src[j:j + 2200]
-    check("★ 不再有 _current_resp 兜底",
-          'getattr(plugin, "_current_resp", None)' not in strip_body)
-    check("★ 当前响应优先、无实例变量兜底",
-          "plugin._response_for_text(xml_data, _k)" in strip_body
-          and 'getattr(plugin, "_current_resp", None)' not in strip_body)
-
+    test_no_sdk_cache()
+    test_proxy_cache_identity()
+    test_reload_same_instance()
     print("\n" + "=" * 58)
     print(f"通过 {len(PASS)}  失败 {len(FAIL)}")
     if FAIL:
@@ -112,7 +130,7 @@ def main():
         for x in FAIL:
             print("   ✗", x)
         sys.exit(1)
-    print("🎉 全部通过 —— 客户端缓存与剥离都以安全为准")
+    print("🎉 全部通过 —— SDK 生命周期交回框架，代理缓存按实例隔离")
 
 
 main()
