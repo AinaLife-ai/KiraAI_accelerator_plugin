@@ -531,18 +531,6 @@
       }
     },
     "fields": {
-      "reuse_http_client": {
-        "type": "switch",
-        "name": "Reuse HTTP client",
-        "default": true,
-        "hint": "Cache the client instead of rebuilding it every step.",
-        "locales": {
-          "zh": {
-            "name": "复用 HTTP 客户端",
-            "hint": "缓存客户端，避免每个模型步都新建连接池与 TLS 握手。默认：开。"
-          }
-        }
-      },
       "compact_memory_dump": {
         "type": "switch",
         "default": false,

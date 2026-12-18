@@ -38,7 +38,7 @@ if _env.gen() != "3":
 main_mod = _env.load("main")
 se = _env.load("stream_engine")
 ACC = next(o for n, o in vars(main_mod).items()
-           if isinstance(o, type) and hasattr(o, "_install_client_cache"))
+           if isinstance(o, type) and hasattr(o, "_install_stream_engine"))
 
 PASS, FAIL = [], []
 

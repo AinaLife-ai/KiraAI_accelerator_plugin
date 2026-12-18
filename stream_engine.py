@@ -180,6 +180,11 @@ class LLMClientProxy:
         # ★ 必须把 request 传进工厂：发送上下文（会话 sid 等）挂在它身上，
         #   工厂拿不到就会退回实例变量 ⇒ 并发会话下消息会发串（线上事故）。
         wrapped = object.__getattribute__(self, "_wrapped")
+        owner = object.__getattribute__(self, "_accel_owner")
+        # 插件已卸载/停用且没有被新实例接管：旧代理必须变成纯透传，
+        # 否则卸载后框架仍持有的客户端还会被旧引擎强制流式/旧配置影响。
+        if owner is not None and getattr(owner, "_terminated", False):
+            return await wrapped.chat(request, **kwargs)
         factory = object.__getattribute__(self, "_engine_factory")
         try:
             return await factory(request).run(wrapped, request, **kwargs)
