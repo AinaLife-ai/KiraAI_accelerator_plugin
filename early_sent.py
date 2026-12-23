@@ -493,19 +493,20 @@ def count_segments_removed(text: str, segments: list, original: str = None) -> i
         return 0
 
 
-def strip_by_content(text: str, segments: list[str]) -> str | None:
-    """按**内容**剥掉已发出的段（贪心锚点版，2026-09-28 审计 P3 重构）。成功返回剩余文本；无法匹配返回 None。
+def strip_by_content_plan(
+    text: str, segments: list[str]
+) -> tuple[str, list[int], list[int]] | None:
+    """与 `strip_by_content` 完全同判据，但额外返回**块序号**。
 
-    ★★★ 与旧版的差别（旧版**确认**会"同时丢内容 + 重复发送"）：
-      旧版要求"从**第一块**开始累加 == 已发内容的前缀" —— 一旦下游插件
-      在已发段**之前**插入新块（xml_tag_fixer 会把散落裸文本包成 `<msg>`），
-      第一块就匹配不上 ⇒ 整段匹配失败 ⇒ 退回按序号剥离（切前 N 块）
-      ⇒ **新增块与第一个已发段被删掉（丢内容），第二个已发段却留下（重复）** ✗✗
-      实测（审计脚本）：`X + E1 + E2 + T3` ⇒ 按序号切 2 块 ⇒ 剩 `E2 + T3`
-      ⇒ X 丢、E2 重复。
-    现在：**保留一切未被匹配的块**，只删掉"匹配上已发内容"的那些块（连同
-    它们**之间**的空块），前后新增的块一律原样保留。上面那个例子得到 `X + T3` ✓
-    （X 保住、E1+E2 剥掉、T3 留下）。
+    返回 ``(剩余文本, 已发块序号, 被删块序号)``；无法锚定时返回 ``None``。
+
+    为什么需要序号（KiraAI 3.5.3+）：框架的解析已从
+    `MessageDeliveryService.parse_xml` 迁到 `XMLOutputParser.parse`，并且
+    `add_message_ids` 变成 `ParsedOutput.attach_message_id` / `serialize`。
+    新版接缝不再“把文本剥短再解析”，而是**解析整棵树、但跳过已抢发节点的
+    tag handler**（避免 `<img>`/`<record>`/自定义标签被重复执行），同时保留
+    原节点用于序列化（模型历史里仍能看到自己说过的每一段与 message_id）。
+    因此需要知道“原文里哪些 `<msg>` 块已经被抢先发出 / 该被去重”。
     """
     if not text or not segments:
         return None
@@ -528,6 +529,7 @@ def strip_by_content(text: str, segments: list[str]) -> str | None:
     # 空块（`<msg/>` 占位）若夹在已消费块之间 ⇒ 一并删（属于同一段已发内容的间隔）；
     # 落在消费区之外的 ⇒ 保留（可能是别的插件新增的占位）。
     _consumed_len, consumed_idxs, _media_used = anchor
+    sent = set(consumed_idxs)
     drop = set(consumed_idxs)
     norm_all = [_norm_seg(text[s:e]) for (s, e) in blocks]
     first_idx, last_idx = consumed_idxs[0], consumed_idxs[-1]
@@ -535,6 +537,22 @@ def strip_by_content(text: str, segments: list[str]) -> str | None:
         # 纯占位 <msg/>：夹在中间，一并删（我们从不抢发这种段）
         if not norm_all[i] and not _block_has_content(text, blocks[i]):
             drop.add(i)
+
+    # ★★★ v1.0.91：锚点只保证"连续且同序"的那一段被剥掉。剩下的已发段**逐段兜底**
+    #   （块级精确匹配）——它们已经发出去过了，留下就会被框架再发一遍。
+    #   这里在**块列表**上模拟 `_strip_leftover_segments`（同一判据、同一顺序），
+    #   以便同时得到被删块在原文中的序号。
+    remaining = [(i, text[s:e]) for i, (s, e) in enumerate(blocks) if i not in drop]
+    for seg in segments:
+        key = _norm_seg(seg)
+        if not key:
+            continue
+        for j, (idx, block) in enumerate(remaining):
+            if _norm_seg(block) == key:
+                sent.add(idx)
+                drop.add(idx)
+                remaining.pop(j)
+                break
 
     out = []
     cursor = 0
@@ -544,10 +562,26 @@ def strip_by_content(text: str, segments: list[str]) -> str | None:
             cursor = e
     out.append(text[cursor:])
     rest = "".join(out)
-    # ★★★ v1.0.91：锚点只保证"连续且同序"的那一段被剥掉。剩下的已发段**逐段兜底**
-    #   （块级精确匹配）——它们已经发出去过了，留下就会被框架再发一遍。
-    rest = _strip_leftover_segments(rest, segments)
-    return rest if rest.strip() else "<msg/>"
+    rest = rest if rest.strip() else "<msg/>"
+    return rest, sorted(sent), sorted(drop)
+
+
+def strip_by_content(text: str, segments: list[str]) -> str | None:
+    """按**内容**剥掉已发出的段（贪心锚点版，2026-09-28 审计 P3 重构）。成功返回剩余文本；无法匹配返回 None。
+
+    ★★★ 与旧版的差别（旧版**确认**会"同时丢内容 + 重复发送"）：
+      旧版要求"从**第一块**开始累加 == 已发内容的前缀" —— 一旦下游插件
+      在已发段**之前**插入新块（xml_tag_fixer 会把散落裸文本包成 `<msg>`），
+      第一块就匹配不上 ⇒ 整段匹配失败 ⇒ 退回按序号剥离（切前 N 块）
+      ⇒ **新增块与第一个已发段被删掉（丢内容），第二个已发段却留下（重复）** ✗✗
+      实测（审计脚本）：`X + E1 + E2 + T3` ⇒ 按序号切 2 块 ⇒ 剩 `E2 + T3`
+      ⇒ X 丢、E2 重复。
+    现在：**保留一切未被匹配的块**，只删掉"匹配上已发内容"的那些块（连同
+    它们**之间**的空块），前后新增的块一律原样保留。上面那个例子得到 `X + T3` ✓
+    （X 保住、E1+E2 剥掉、T3 留下）。
+    """
+    plan = strip_by_content_plan(text, segments)
+    return None if plan is None else plan[0]
 
 
 def mark_early_sent(resp, segments: list[str], full_text: str) -> None:

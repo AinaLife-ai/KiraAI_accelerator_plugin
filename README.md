@@ -24,14 +24,15 @@
 
 ## 装什么、怎么装
 
-> **兼容性**：KiraAI **3.2.0+**（含 3.3、3.4.0、3.4.1、3.4.2、3.5.0、**3.5.2**；兼容判断走特征识别，不绑版本号）。
+> **兼容性**：KiraAI **3.2.0+**（含 3.3、3.4.0、3.4.1、3.4.2、3.5.0、3.5.2、**3.5.3**；兼容判断走特征识别，不绑版本号）。
 > 测试：`sh run_tests.sh` 跑当前 `KIRA_FW`；`sh run_matrix.sh <框架目录...>` 用**同一套测试**跑多版本，任何 `[SKIP]` / 失败都不算绿。
 > **3.x 兼容要点**（细节都在下面的更新日志里）：
 > · 接管框架的每个方法都**原样透传** `*args/**kwargs`，框架加参数不会让发送失败；
-> · 抢发走框架推荐的 `ctx.send_message_chain`，并把出站历史的 **bot 身份**一起带上；
+> · 抢发走框架推荐的 `ctx.send_message_chain`；3.5.2 及以前带上出站历史的 **bot 身份**，3.5.3 起框架取消该参数（改由 adapter capability 读取）⇒ 插件按入口 + 底层签名探测，绝不误传已删除的参数；
 > · 去重按**链侧签名**对账（文字 + 媒体身份 + 生成类元素种类），解析期改写影响不到；
-> · 接缝在**解析之前**：框架不会再解析已抢发的段 ⇒ 不会重复生成/重复发送；
-> · 3.5.2 起模型客户端生命周期由框架统一管理（`initialize()` / `reload()` / `terminate()`），本插件不再缓存或关闭 SDK 客户端（3.4.0 时代的“退出不关闭”复用外壳已于 v1.2.0 移除）。
+> · 接缝在**解析之前**：3.5.2 及以前包 `parse_xml` / `add_message_ids`；**3.5.3 起框架迁到 `XMLOutputParser` / `ParsedOutput`** ⇒ 插件改为在解析树里**跳过已抢发/去重节点的 tag handler**，同时保留完整节点用于 `serialize()`（模型历史与 message_id 不错位）；
+> · 3.5.2 起模型客户端生命周期由框架统一管理（`initialize()` / `reload()` / `terminate()`），本插件不再缓存或关闭 SDK 客户端（3.4.0 时代的“退出不关闭”复用外壳已于 v1.2.0 移除）；
+> · 3.5.3 新增 OpenAI Responses / ChatGPT 提供商：自动思考按 `reasoning_effort` 顶层字段注入（框架转成 `reasoning.effort`），不再把 chat.completions 的 `extra_body` 写法套给 Responses。
 
 1. 下载 `kira_accelerator` 文件夹（或 zip 解压）
 2. 放进 KiraAI 的 `data/plugins/` 目录
@@ -178,6 +179,7 @@ KiraAI 默认是「等模型把整段话写完，再一次性给你」。
 | 你的情形 | 自动思考开关还管用吗 |
 |---|---|
 | 提供商是 **OpenAI 兼容系**（阿里 / 硅基 / 火山 / 魔搭 / OpenAI…） | ✅ **管用**。判定要思考 → 我们往 `extra_body` 里补 `reasoning_effort` / `enable_thinking`；判定不要思考 → **默认就会主动关闭**（会主动发 `enable_thinking: false`，并把提供商那份"开"键清掉，让同一维度只剩一个声音） |
+| 提供商是 **OpenAI Responses / ChatGPT**（3.5.3 新增） | ✅ **管用**。自动改用顶层 `reasoning_effort`（框架的 Responses 客户端会转成 `reasoning.effort`），不再把 `extra_body.enable_thinking` 那套发给 Responses API |
 | 提供商是 **DeepSeek** | ✅ **管用**。`thinking` 放 `extra_body`，`reasoning_effort` 放**顶层**（和框架自己的 DeepSeek 客户端写法一致，且只用 high/max 两个合法值） |
 | 提供商是 **Anthropic** | ✅ **管用**。`thinking` 放在请求体**顶层**，并且 `budget_tokens` 会自动夹到小于 `max_tokens`（Anthropic 的硬约束，不夹会直接 400） |
 
@@ -349,7 +351,7 @@ KiraAI 默认是「等模型把整段话写完，再一次性给你」。
 
 ### 与其它插件的兼容
 
-我们用**真实源码**测过插件市场上 **12 个**较活跃的插件（版本逐一比对，均为最新）：
+我们用**真实源码**测过插件市场上 **12 个**较活跃的插件（版本逐一比对，均为最新；v1.2.1 又按 3.5.3 复测了最新版 18 个插件的同进程加载，见下方说明）：
 
 | 插件 | 我们做的避让 |
 |---|---|
@@ -365,6 +367,14 @@ KiraAI 默认是「等模型把整段话写完，再一次性给你」。
 | **QQ 增强**（xxynet/kira-ai-plugin-qq-enhance） | 它的「**表情独立成行**」挂在 `AFTER_XML_PARSE` 钩子上 ⇒ 我们抢先发送时**补广播这个钩子**，并**按钩子改写后的内容发送**（不补就功能失效） |
 | **XML 结构修复器**（znq19/xml_tag_fixer） | 它会**改写 `text_response`**（补 `<msg>`、空行分段拆条、跨消息合并、转义实体）⇒ 我们把"剥离已抢发段"从**按序号**改成**按内容匹配**，文本被改写也切得准 |
 | Builtin kira-ai（XML 校验） | 它在 `ON_LLM_RESPONSE` 里按**完整原文**做校验 ⇒ 我们**不改写** `text_response`，只打私有标记 |
+
+> **3.5.3 复测（v1.2.1）**：用最新版真实源码复测了 `xml_tag_fixer 1.6.0`、`sticker_control 1.2.2`、
+> `output_word_replacer 2.2.3`、`magpie_acp_cache 1.3.0`、`qqbot-fullmsg-bridge 1.6.50`，
+> 以及 sustained-chat / Default-Chat-Z / KSM / ADS / anti-harass / Alife-Memory-Z /
+> fold_fan / forward_fix / mimo-tts / midflight / qq-enhance2 / payload-defense
+> 等 **17 个插件与提速器在 KiraAI 3.5.3 下同进程加载全部 ready**；另复测 `sticker-plus 1.6.0`
+> 的标签只执行一次语义。改写文本、插入前置块、内容去重、message_id 对位均通过
+> （`tests/test_output_parser_353.py` + 外部真实源码探针）。
 
 > **关于「表情随机位置」的说明**：抢先发送是**逐段**广播 `AFTER_XML_PARSE` 的，
 > 而「随机位置」（QQ 增强 / Sticker Control 的 `random_position`）需要在**整批**链里重排。
@@ -413,6 +423,32 @@ A：把你的图（webp/jpg/png）丢进 `wallpapers/` 目录，面板里就会�
 <summary><b>📜 更新日志</b>（点击展开）</summary>
 
 > 只记「改了什么 / 为什么」。更早的逐版本细节见 GitHub 提交历史。
+
+### 1.2.1（KiraAI v3.5.3）
+
+- **兼容 3.5.3 的 `send_message_chain` 签名变更**：框架取消了 `memory_message` / `bot`
+  参数，并把 `Session` 对象（而不是 sid 字符串）传给 delivery。插件：
+  - 对账/台账/节奏统一把 `Session` 归一成 sid 字符串（`_sid_key`）——
+    修掉 3.5.3 上 `sid + "\x00"` 的 TypeError 导致抢发对账静默失效、已抢发段被重发；
+  - `bot` 参数改为**入口 + 底层 delivery 双重探测**（`_send_accepts_kwarg`），
+    第三方 `**kwargs` 包装器也不会把已删除的参数透传进 3.5.3 delivery。
+- **兼容 3.5.3 的 `XMLOutputParser` / `ParsedOutput` 新解析链路**：`execute.py`
+  不再调用 `delivery.parse_xml` / `add_message_ids`（只剩 deprecated 兼容壳），
+  改用 `output_parser.parse()` + `prepare()` / `attach_message_id()` / `serialize()`。
+  插件新增 `early_sent_output_parser` 接管点：
+  - 复用原有内容匹配判据（新增 `strip_by_content_plan`，`strip_by_content` 行为不变）；
+  - 在解析树里**跳过已抢发/内容去重节点的 tag handler**（出图/TTS/自定义标签不再执行第二次）；
+  - **保留完整节点树**用于 `serialize()`，并预先写入 `message_id`（抢发结果 / 去重块空占位），
+    模型历史完整、ID 不错位；
+  - 旧 `parse_xml` / `add_message_ids` 接管保留（兼容旧框架与旧调用者），并避免与新接缝重复剥离；
+  - 抢发自己的解析优先走框架 `output_parser`，不再每段调用 deprecated 的 `parse_xml`。
+- **兼容 3.5.3 新增的 OpenAI Responses / ChatGPT 提供商**：请求钩子改挂
+  `OpenAILLMClientBase`（旧框架退回 `OpenAICompatibleLLMClient`）；Responses 协议按
+  顶层 `reasoning_effort` 注入（框架转成 `reasoning.effort`），不再把 chat.completions
+  的 `extra_body` 写法塞给 Responses API。
+- 测试：新增 `tests/test_output_parser_353.py`（Session 对象对账、tag 只执行一次、
+  完整序列化与 message_id 对齐、内容去重占位、output_parser 自解析、严格签名不传 bot）；
+  全套自检在 **3.5.3 / 3.5.2 / 3.5.0 / 3.4.2** 上均通过（<3.5.3 自动跳过新解析器专属断言）。
 
 ### 1.2.0（KiraAI v3.5.2）
 

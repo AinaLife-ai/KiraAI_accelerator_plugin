@@ -135,6 +135,12 @@ async def main():
     expected = {"stream_engine"}
     if plugin.force_stream or plugin.early_send:
         expected.add("early_sent_dedupe_delivery" if GEN != "2" else "early_sent_strip")
+        # 3.5.3+ 的新解析入口 XMLOutputParser（旧世代没有该模块 ⇒ 不要求）
+        try:
+            importlib.import_module("core.workflow.src.im.output_parser")
+            expected.add("early_sent_output_parser")
+        except Exception:  # noqa: BLE001
+            pass
     if plugin._tool_gate.enabled or getattr(plugin, "_eager_enabled", False):
         expected.add("parallel_tools")
     if plugin.takeover_memory_dump and GEN == "2":
