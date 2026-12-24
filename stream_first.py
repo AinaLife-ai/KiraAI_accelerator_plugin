@@ -211,7 +211,13 @@ def _absorb(chunk: LLMStreamChunk, text_parts, reasoning_parts, tool_acc) -> Non
             continue
         idx = frag.get("index")
         if idx is None:
-            idx = len(tool_acc)
+            keys = []
+            for k in tool_acc.keys():
+                try:
+                    keys.append(int(k))
+                except Exception:  # noqa: BLE001
+                    pass
+            idx = max(keys, default=-1) + 1
         acc = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
         if frag.get("id"):
             acc["id"] = frag["id"]

@@ -64,6 +64,7 @@ check("★ _user_text 里**优先**走结构判据，字符串剥离只作兜底
 
 print()
 print("═══ 3) 实跑：结构判据（用假的 event / chain）")
+fw = None
 try:
     sys.path.insert(0, str(HERE / "tests"))
     import os
@@ -110,7 +111,10 @@ try:
           S("[Image 没闭合的描述 然后没有右括号").startswith("[Image "),
           S("[Image 没闭合的描述 然后没有右括号")[:20])
 except Exception as e:  # noqa: BLE001
-    check(f"（框架源码不可用时跳过实跑：{type(e).__name__}）", False, str(e)[:60])
+    if not fw:
+        print(f"⏭ 跳过实跑：需要 KiraAI 框架源码（{type(e).__name__}）")
+    else:
+        check(f"（框架实跑异常：{type(e).__name__}）", False, str(e)[:60])
 
 print()
 print("═══ 4) 计分语义：剥完只剩 [图] 时，不该命中「消息长」")
