@@ -1352,6 +1352,12 @@ class AcceleratorPlugin(BasePlugin):
                 if base_fn is not base_target and not self._accepts_kwarg(
                         self._unwrap_for_signature(target), name):
                     return False
+                # 实例级包装器可能没有 __wrapped__（只是 **kwargs 转发）⇒
+                # 再看类上的实现（我们的类级包装会解到原实现，3.5.3 原实现没有 bot）。
+                cls_target = getattr(type(delivery), "send_message_chain", None)
+                if cls_target is not None and not self._accepts_kwarg(
+                        self._unwrap_for_signature(cls_target), name):
+                    return False
         except Exception:  # noqa: BLE001
             pass
         return True
