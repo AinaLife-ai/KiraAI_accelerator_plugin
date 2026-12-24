@@ -23,8 +23,8 @@ ROOT = _env.ROOT            # 被测插件根（以前这里硬编码了开发�
 PLUGIN_ID = "kira_accelerator"
 
 # 框架在导入期就会建日志目录，必须先切到有 data/ 的地方
-os.makedirs("/tmp/itest/data", exist_ok=True)
-os.chdir("/tmp/itest")
+os.makedirs(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest") + "/data", exist_ok=True)
+os.chdir(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest"))
 sys.path.insert(0, FRAMEWORK)
 
 PASS, FAIL = [], []

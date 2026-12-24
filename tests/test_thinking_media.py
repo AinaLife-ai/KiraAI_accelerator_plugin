@@ -67,8 +67,8 @@ print("═══ 3) 实跑：结构判据（用假的 event / chain）")
 try:
     sys.path.insert(0, str(HERE / "tests"))
     import os
-    os.makedirs("/tmp/itest/data", exist_ok=True)
-    os.chdir("/tmp/itest")
+    os.makedirs(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest") + "/data", exist_ok=True)
+    os.chdir(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest"))
     import _env
     fw = _env.framework()
     if fw:

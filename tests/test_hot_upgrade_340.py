@@ -17,8 +17,8 @@ import sys
 import types
 from pathlib import Path
 
-os.makedirs("/tmp/itest/data", exist_ok=True)
-os.chdir("/tmp/itest")
+os.makedirs(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest") + "/data", exist_ok=True)
+os.chdir(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _env  # noqa: E402
 
@@ -117,7 +117,7 @@ def ctx_of(delivery):
         send_message_chain=send, provider_mgr=types.SimpleNamespace(),
         adapter_mgr=None, config={}, event_bus=None, persona_mgr=None,
         sticker_mgr=None, tool_mgr=None, session_mgr=None, prompt_mgr=None,
-        db=None, plugin_mgr=None, get_plugin_data_dir=lambda: "/tmp/itest/data/plugin")
+        db=None, plugin_mgr=None, get_plugin_data_dir=lambda: os.environ.get("ACCEL_TEST_TMP", "/tmp/itest") + "/data/plugin")
 
 async def main():
     print("#" * 70)

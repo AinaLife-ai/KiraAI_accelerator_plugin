@@ -41,8 +41,8 @@ import re
 import sys
 from pathlib import Path
 
-os.makedirs("/tmp/itest/data", exist_ok=True)
-os.chdir("/tmp/itest")
+os.makedirs(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest") + "/data", exist_ok=True)
+os.chdir(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _env  # noqa: E402
 
