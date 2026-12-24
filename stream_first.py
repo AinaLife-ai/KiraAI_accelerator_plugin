@@ -207,7 +207,11 @@ def _absorb(chunk: LLMStreamChunk, text_parts, reasoning_parts, tool_acc) -> Non
     if chunk.delta_reasoning:
         reasoning_parts.append(chunk.delta_reasoning)
     for frag in chunk.tool_calls_delta or []:
-        idx = frag.get("index", 0)
+        if not isinstance(frag, dict):
+            continue
+        idx = frag.get("index")
+        if idx is None:
+            idx = len(tool_acc)
         acc = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
         if frag.get("id"):
             acc["id"] = frag["id"]

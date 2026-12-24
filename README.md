@@ -442,6 +442,15 @@ A：把你的图（webp/jpg/png）丢进 `wallpapers/` 目录，面板里就会�
     模型历史完整、ID 不错位；
   - 旧 `parse_xml` / `add_message_ids` 接管保留（兼容旧框架与旧调用者），并避免与新接缝重复剥离；
   - 抢发自己的解析优先走框架 `output_parser`，不再每段调用 deprecated 的 `parse_xml`。
+- **兼容 3.5.3 的 `LLMStreamChunk.response`（完整响应）与完整 tool_call 片段**：
+  3.5.3 新增 `chunk.response`（OpenAI Responses 携带 `message_extra["openai_responses"]`
+  加密 reasoning 状态；ChatGPT 的 `chat()` 直接依赖 final chunk 的 `response`）。
+  流式引擎以前会丢掉该对象（Responses 工具续轮断链），并把不带 `index` 的完整
+  tool_call 片段全部挤到 index 0（多个工具调用被合并）。现在：
+  - 优先返回 final chunk 的完整响应对象（保留 `message_extra` / `status` 等 provider 状态），
+    缺失字段再用流式累积值补齐；
+  - 不带 `index` 的完整 tool_call 自动分配唯一 index，多个调用互不覆盖；
+  - 旧格式（无 `chunk.response`）路径不变。
 - **兼容 3.5.3 新增的 OpenAI Responses / ChatGPT 提供商**：请求钩子改挂
   `OpenAILLMClientBase`（旧框架退回 `OpenAICompatibleLLMClient`）；Responses 协议按
   顶层 `reasoning_effort` 注入（框架转成 `reasoning.effort`），不再把 chat.completions
@@ -451,10 +460,16 @@ A：把你的图（webp/jpg/png）丢进 `wallpapers/` 目录，面板里就会�
     新链 `A B`）不再被误判成重复吞掉（链签名对账与段台账对账两处都改）；
   - 抢发结果 `ok=False`（适配器返回失败但不抛异常）不再当成已投递记账/跳过：
     `_emit_segment` 返回 `False` 并交回框架重发，`output_parser` 也不跳过失败节点；
-- 测试：新增 `tests/test_output_parser_353.py`（27 项：Session 对象对账、`**kwargs`
+  - 解析 inflight 标记从实例变量改为**按任务计数**：并发请求的框架解析不会被
+    另一请求正在进行的抢发解析误放行（后台子任务也不会继承该标记）；
+- 测试：新增 `tests/test_output_parser_353.py`（29 项：Session 对象对账、`**kwargs`
   入口不误传 bot、tag 只执行一次、完整序列化与 message_id 对齐、内容去重占位、
-  output_parser 自解析、改写文本/前置插入块、超集不误吞、ok=False 重发）；
-  全套自检在 **3.5.3 / 3.5.2 / 3.5.0 / 3.4.2** 上均通过（<3.5.3 自动跳过新解析器专属断言）。
+  output_parser 自解析、改写文本/前置插入块、超集不误吞、ok=False 重发、并发任务
+  inflight 隔离）与
+  `tests/test_core353_stream_response.py`（12 项：chunk.response 完整响应保留 /
+  message_extra、缺字段补齐、无 index 完整 tool_call 不合并、旧路径回归、
+  只在完整响应里给 tool_calls 的工具轮标记）；
+  全套自检在 **3.5.3 / 3.5.2 / 3.5.0 / 3.4.2** 上均通过（<3.5.3 自动跳过新解析器/响应专属断言）。
 
 ### 1.2.0（KiraAI v3.5.2）
 

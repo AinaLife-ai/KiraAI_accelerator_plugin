@@ -326,6 +326,13 @@ class StreamEngine:
         # 这里只当"不透明快照"存着，取值统一走 _usage_values()，两代都不炸。
         usage: Any = None
         saw_tool_call = False
+        # ★ 3.5.3：框架给 LLMStreamChunk 增加 `response`（完整 LLMResponse，
+        #   携带 provider 私有状态，例如 OpenAI Responses 的加密 reasoning
+        #   `message_extra["openai_responses"]`；ChatGPT 的 chat() 也直接
+        #   依赖这个 final chunk 返回）。流式聚合时**必须保留它**：
+        #   · 直接用 fallback response 作为返回对象（保留 message_extra/status 等）；
+        #   · 它缺失的字段再用流式累积值补齐。
+        fallback_response: Any = None
 
         emitter = (SegmentEmitter(hold_sticker=self.hold_sticker)
                    if (self.emit is not None and not _suppress_emit) else None)
@@ -372,17 +379,29 @@ class StreamEngine:
 
         async for chunk in _guarded(stream_fn(request, **kwargs)):
             chunks += 1
-            _absorb(chunk, text_parts, reasoning_parts, tool_acc)
-            if chunk.tool_calls_delta:
+            _fragments = chunk.tool_calls_delta or []
+            if _fragments:
                 saw_tool_call = True
-                if eager_turn is not None:
-                    for _frag in chunk.tool_calls_delta:
-                        try:
-                            eager_turn.feed(_frag)
-                        except Exception:  # noqa: BLE001
-                            logger.debug(
-                                "[accel] 工具提前执行分片处理失败（忽略）",
-                                exc_info=True)
+                # ★ 3.5.3 起有些提供商（OpenAI Responses 的 final chunk、
+                #   基类 chat_stream 兜底）把**完整 tool_call 对象**放进
+                #   `tool_calls_delta`，不带 `index`（框架自己按 complete_tools
+                #   处理）。这里统一补上唯一 index，避免多个调用全挤到 0 合并。
+                _fragments = _normalize_tool_fragments(_fragments, tool_acc)
+            _absorb(chunk, text_parts, reasoning_parts, tool_acc, _fragments)
+            if _fragments and eager_turn is not None:
+                for _frag in _fragments:
+                    try:
+                        eager_turn.feed(_frag)
+                    except Exception:  # noqa: BLE001
+                        logger.debug(
+                            "[accel] 工具提前执行分片处理失败（忽略）",
+                            exc_info=True)
+            if getattr(chunk, "response", None) is not None:
+                fallback_response = chunk.response
+                if getattr(fallback_response, "tool_calls", None):
+                    # provider 只在完整响应里给出 tool_calls（delta 为空）⇒ 本轮是工具轮，
+                    # 不能再抢发文本（否则文本被抢发后框架不会发送，形成工具轮孤儿文本）。
+                    saw_tool_call = True
             if getattr(chunk, "is_final", False) and eager_turn is not None:
                 try:
                     eager_turn.finalize()
@@ -438,21 +457,46 @@ class StreamEngine:
             except Exception:  # noqa: BLE001
                 logger.debug("[accel] 工具提前执行收尾失败（忽略）", exc_info=True)
 
-        resp = LLMResponse("".join(text_parts))
-        resp.reasoning_content = "".join(reasoning_parts)
+        # 有些 provider 只在 chunk.response 里给出 tool_calls（chunk.tool_calls_delta 为空）
+        # ⇒ 也要按工具轮处理（否则早发的文本不会被标成"工具轮内已发"）。
+        if fallback_response is not None and getattr(fallback_response, "tool_calls", None):
+            saw_tool_call = True
+
+        built_tool_calls = []
         for idx in sorted(tool_acc):
             a = tool_acc[idx]
-            resp.tool_calls.append({
+            built_tool_calls.append({
                 "id": a["id"],
                 "type": "function",
                 "function": {"name": a["name"], "arguments": a["arguments"]},
             })
-        if usage:
-            in_tokens, out_tokens, cached_tokens = _usage_values(usage)
-            resp.input_tokens = in_tokens
-            resp.output_tokens = out_tokens
-            resp.cached_tokens = cached_tokens
-        resp.time_consumed = round(time.perf_counter() - started, 2)
+        if fallback_response is not None:
+            # ★ 3.5.3：优先返回提供商给的完整响应对象（保留 message_extra /
+            #   status / 其它 provider 私有字段）；只在它缺字段时用流式累积补齐。
+            resp = fallback_response
+            if not getattr(resp, "text_response", ""):
+                resp.text_response = "".join(text_parts)
+            if not getattr(resp, "reasoning_content", ""):
+                resp.reasoning_content = "".join(reasoning_parts)
+            if not getattr(resp, "tool_calls", None) and built_tool_calls:
+                resp.tool_calls = built_tool_calls
+            if getattr(resp, "input_tokens", None) is None and usage:
+                in_tokens, out_tokens, cached_tokens = _usage_values(usage)
+                resp.input_tokens = in_tokens
+                resp.output_tokens = out_tokens
+                resp.cached_tokens = cached_tokens
+            if getattr(resp, "time_consumed", None) is None:
+                resp.time_consumed = round(time.perf_counter() - started, 2)
+        else:
+            resp = LLMResponse("".join(text_parts))
+            resp.reasoning_content = "".join(reasoning_parts)
+            resp.tool_calls.extend(built_tool_calls)
+            if usage:
+                in_tokens, out_tokens, cached_tokens = _usage_values(usage)
+                resp.input_tokens = in_tokens
+                resp.output_tokens = out_tokens
+                resp.cached_tokens = cached_tokens
+            resp.time_consumed = round(time.perf_counter() - started, 2)
 
         # ★ 兼容性关键：**不改写 resp.text_response**
         #   实测框架内置 kira-ai 插件与 sustained-chat 插件都会在 ON_LLM_RESPONSE 里
@@ -567,13 +611,59 @@ def _usage_values(usage: Any) -> tuple[Any, Any, Any]:
     )
 
 
-def _absorb(chunk, text_parts, reasoning_parts, tool_acc) -> None:
+def _normalize_tool_fragments(fragments, tool_acc) -> list:
+    """给不带 `index` 的**完整** tool_call 片段补上唯一 index。
+
+    3.5.3 的 OpenAI Responses final chunk（以及基类 chat_stream 兜底）把完整
+    tool_call dict（id/type/function）直接放进 `tool_calls_delta`，没有 `index`。
+    旧聚合逻辑用 `frag.get("index", 0)` ⇒ 多个调用全部挤进 0、互相覆盖/拼接。
+    """
+    out = []
+    known = []
+    for frag in fragments or []:
+        if not isinstance(frag, dict):
+            continue
+        if frag.get("index") is not None:
+            try:
+                known.append(int(frag["index"]))
+            except Exception:  # noqa: BLE001
+                pass
+    keys = []
+    for k in tool_acc.keys():
+        try:
+            keys.append(int(k))
+        except Exception:  # noqa: BLE001
+            pass
+    next_idx = max([*keys, *known], default=-1) + 1
+    for frag in fragments or []:
+        if not isinstance(frag, dict):
+            continue
+        if frag.get("index") is None:
+            frag = dict(frag)
+            frag["index"] = next_idx
+            next_idx += 1
+        out.append(frag)
+    return out
+
+def _absorb(chunk, text_parts, reasoning_parts, tool_acc,
+            tool_fragments=None) -> None:
     if chunk.delta_text:
         text_parts.append(chunk.delta_text)
     if chunk.delta_reasoning:
         reasoning_parts.append(chunk.delta_reasoning)
-    for frag in chunk.tool_calls_delta or []:
-        idx = frag.get("index", 0)
+    frags = chunk.tool_calls_delta if tool_fragments is None else tool_fragments
+    for frag in frags or []:
+        if not isinstance(frag, dict):
+            continue
+        idx = frag.get("index")
+        if idx is None:
+            keys = []
+            for k in tool_acc.keys():
+                try:
+                    keys.append(int(k))
+                except Exception:  # noqa: BLE001
+                    pass
+            idx = max(keys, default=-1) + 1
         acc = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
         if frag.get("id"):
             acc["id"] = frag["id"]

@@ -58,6 +58,36 @@ PLUGIN_ID = "kira_accelerator"
 _ACTIVE_RESP: contextvars.ContextVar = contextvars.ContextVar(
     "kira_accelerator_active_response", default=None)
 
+#: "我们自己的解析正在进行"的标记：按**任务**计数（不是实例变量 / ContextVar）。
+#: 为什么不用实例变量：并发请求 A 抢发解析时（tag handler 可能 await 出图/TTS）
+#: 若 B 的框架解析看到同一个计数 ⇒ B 会跳过解析前剥离 ⇒ 已抢发段被重复执行。
+#: 为什么不用 ContextVar：tag handler 里 create_task 出的后台任务会继承 1 且
+#: 永不归零 ⇒ 该任务之后的框架解析永远绕过剥离。按 current_task 身份计数既
+#: 隔离并发请求，又不会被后台子任务继承。
+_PARSE_INFLIGHT: dict[int, int] = {}
+
+def _parse_task_key() -> int:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return id(task) if task is not None else 0
+
+def _parse_inflight_enter() -> int:
+    key = _parse_task_key()
+    _PARSE_INFLIGHT[key] = _PARSE_INFLIGHT.get(key, 0) + 1
+    return key
+
+def _parse_inflight_exit(key: int) -> None:
+    left = _PARSE_INFLIGHT.get(key, 0) - 1
+    if left > 0:
+        _PARSE_INFLIGHT[key] = left
+    else:
+        _PARSE_INFLIGHT.pop(key, None)
+
+def _parse_inflight_active() -> bool:
+    return _PARSE_INFLIGHT.get(_parse_task_key(), 0) > 0
+
 #: "上次发送时刻"这张表最多记多少个会话（超出整体清空，防长期运行内存累积）
 MAX_PACING_SIDS = 512
 
@@ -83,11 +113,12 @@ class _AccelParsedOutput:
         的 `early + rest + 占位` 结果形状一致）。
     """
 
-    __slots__ = ("_base", "_root", "_tag_set", "_skip_ids", "_pre_ids",
+    __slots__ = ("_base", "_raw_text", "_root", "_tag_set", "_skip_ids", "_pre_ids",
                  "_nodes", "_started", "actions")
 
     def __init__(self, base, skip_nodes, pre_ids):
         self._base = base
+        self._raw_text = getattr(base, "_raw_text", "")
         self._root = base._root
         self._tag_set = base._tag_set
         self._skip_ids = {id(n) for n in skip_nodes}
@@ -392,7 +423,6 @@ class AcceleratorPlugin(BasePlugin):
         #   两层都留了兜底：链级对账（v1.0.85）仍在，剥离失败只告警、不改变发送。
         #: 本轮响应文本 -> (抢发结果列表, 被去重删掉的 <msg> 位置)
         self._strip_ctx: dict[str, tuple] = {}
-        self._accel_parse_inflight: int = 0       # 我们自己调 parse_xml 时的标记
         # （`_ledger_consumed` 已删除：它编码的是"已消费 ⇒ 跳过剥离"这个
         #   错误设计，而它正是"还是经常重复发送"的根因 ——
         #   每一次 send_xml_messages 对应多步 loop 的一步，台账按步消费即可，
@@ -1366,24 +1396,23 @@ class AcceleratorPlugin(BasePlugin):
         #   框架真正调用的那个入口；同时避免每段抢发刷 DeprecationWarning。
         parser = self._output_parser()
         if parser is not None:
-            self._accel_parse_inflight = getattr(self, "_accel_parse_inflight", 0) + 1
+            _tok = _parse_inflight_enter()
             try:
                 parsed = parser.parse(seg, tag_set)
                 await parsed.prepare()
                 return list(getattr(parsed, "actions", None) or [])
             finally:
-                self._accel_parse_inflight = max(
-                    0, getattr(self, "_accel_parse_inflight", 1) - 1)
+                _parse_inflight_exit(_tok)
         delivery = getattr(self.ctx, "message_delivery", None)
         parse = getattr(delivery, "parse_xml", None) if delivery is not None else None
         if parse is not None:
             # ★ v1.0.86：标记"这是我们自己为了抢发而解析"，让包装过的 parse_xml
             #   不要对我们自己的段做"解析前剥离"（否则会剥掉刚要发的内容）。
-            self._accel_parse_inflight = getattr(self, "_accel_parse_inflight", 0) + 1
+            _tok = _parse_inflight_enter()
             try:
                 return await parse(seg, tag_set)
             finally:
-                self._accel_parse_inflight = max(0, getattr(self, "_accel_parse_inflight", 1) - 1)
+                _parse_inflight_exit(_tok)
         return await mp._parse_xml_msg(seg, tag_set)
 
     @on.llm_response(priority=Priority.LOW)
@@ -1481,14 +1510,15 @@ class AcceleratorPlugin(BasePlugin):
         安全边界：
           · 只对"**在本轮响应文本里**"的调用生效（`_turn_for_text` 精确匹配）——
             别的插件自己解析 XML 不会被误伤；
-          · acc 自己为了抢发而解析时打了 `_accel_parse_inflight` 标记 ⇒ 直接放行；
+          · acc 自己为了抢发而解析时打了**任务级** inflight 标记 ⇒ 直接放行
+            （只放行当前任务；并发请求/后台子任务不受影响）；
           · 剥离函数复用 2.x 的 `strip_early_sent_smart`（按内容剥离，抗改写）；
           · 任何异常都只告警并按**原文本**解析（宁可多生成一次，也不改变发送语义）。
         """
         async def parse_xml(xml_data=None, tag_set=None, *args, **kwargs):
             if getattr(self, "_terminated", False):
                 return await original(xml_data, tag_set, *args, **kwargs)
-            if getattr(self, "_accel_parse_inflight", 0):
+            if _parse_inflight_active():
                 return await original(xml_data, tag_set, *args, **kwargs)
             try:
                 key, segs, early = self._turn_for_text(xml_data)
@@ -1550,12 +1580,11 @@ class AcceleratorPlugin(BasePlugin):
                 logger.exception("[accel] 解析前剥离失败（按原文本解析）")
             # 旧接缝剥离后，标记“这是内部解析”，避免 3.5.3+ 的 output_parser
             # 接缝对同一份（已剥短的）文本再算一遍计划。
-            self._accel_parse_inflight = getattr(self, "_accel_parse_inflight", 0) + 1
+            _tok = _parse_inflight_enter()
             try:
                 return await original(xml_data, tag_set, *args, **kwargs)
             finally:
-                self._accel_parse_inflight = max(
-                    0, getattr(self, "_accel_parse_inflight", 1) - 1)
+                _parse_inflight_exit(_tok)
         return parse_xml
 
     def _ids_splice_factory(self, original):
@@ -1683,7 +1712,7 @@ class AcceleratorPlugin(BasePlugin):
         def parse(parser_self, *args, **kwargs):
             if getattr(self, "_terminated", False):
                 return original(parser_self, *args, **kwargs)
-            if getattr(self, "_accel_parse_inflight", 0):
+            if _parse_inflight_active():
                 return original(parser_self, *args, **kwargs)
             base = original(parser_self, *args, **kwargs)
             try:

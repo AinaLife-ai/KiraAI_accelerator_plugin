@@ -116,6 +116,7 @@ run "★★★3.5.0 用量形态（TokenUsage）" tests/test_core350_usage_shape
 run "★★★3.5.0 工具状态回调顺序" tests/test_core350_tool_status.py
 run "★★★3.5.0 请求只读（缓存前缀零影响）" tests/test_core350_cache_invariance.py
 run "★★★3.5.3 解析器接缝（output_parser）" tests/test_output_parser_353.py
+run "★★★3.5.3 流式完整响应（chunk.response / 完整 tool_call）" tests/test_core353_stream_response.py
 run "★★真实广播（handler 被调用）" tests/test_broadcast_e2e.py
 run "★★★挂载链路（真跑 initialize）" tests/test_attach_full_e2e.py
 

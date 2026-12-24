@@ -21,7 +21,8 @@
   D. 内容去重块在 `serialize()` 里是 `message_id=""` 占位、且不会被发送；
   E. 抢发自己的解析走 `output_parser`（不再调用 deprecated 的 `parse_xml`）；
   F. 下游改写文本（已发段前插入新块）时只跳过已发块、ID 仍对位；
-  G. 新内容包含已发短文本（超集）不被误吞；抢发返回 `ok=False` 交回框架重发（不丢内容）。
+  G. 新内容包含已发短文本（超集）不被误吞；抢发返回 `ok=False` 交回框架重发（不丢内容）；
+  H. 并发请求下，一个请求的抢发解析（tag handler 挂起）不影响另一个请求的解析前跳过。
 
 Run: python3 tests/test_output_parser_353.py
 """
@@ -87,6 +88,20 @@ class CardTag(BaseTag):
     async def handle(self, value, **kwargs):
         type(self).calls += 1
         return [Text("card:" + value)]
+
+
+class SlowTag(BaseTag):
+    """解析时会挂起的标签，用于制造并发解析窗口。"""
+    name = "slow"
+    started = None
+    release = None
+
+    async def handle(self, value, **kwargs):
+        if type(self).started is not None:
+            type(self).started.set()
+        if type(self).release is not None:
+            await type(self).release.wait()
+        return [Text("slow:" + value)]
 
 
 class FakeAdapter:
@@ -384,6 +399,41 @@ async def case_failed_result_not_dropped():
         plugin.patches.uninstall_all()
 
 
+async def case_concurrent_parse_inflight():
+    print("\n[H] 并发请求：一个请求的抢发解析不能影响另一个请求的解析前跳过")
+    ts = TagSet()
+    ts.register(TextTag, SlowTag)
+    plugin, adapter, delivery, _parser = make_plugin(ts)
+    try:
+        SlowTag.started = asyncio.Event()
+        SlowTag.release = asyncio.Event()
+
+        async def slow_parse():
+            return await plugin._parse_seg_actions("<msg><slow>x</slow></msg>", ts, None)
+
+        task_a = asyncio.create_task(slow_parse())
+        await asyncio.wait_for(SlowTag.started.wait(), timeout=2)
+        # 任务 A 正卡在 tag handler 里；此时任务 B 的框架解析必须照常执行跳过计划
+        event_b = Ev()
+        event_b.event_id = "ev-b-concurrent"
+        seg_b1 = "<msg><text>B1</text></msg>"
+        full_b = seg_b1 + "<msg><text>B2</text></msg>"
+        key_b = plugin._ckey(SID, event_b.event_id)
+        plugin._sent_ledger[key_b] = [seg_b1]
+        plugin._early_results[key_b] = [KiraIMSentResult(message_id="M1", ok=True)]
+        plugin._resp_by_sid[key_b] = LLMResponse(full_b)
+        parsed_b = XMLOutputParser().parse(full_b, ts)
+        await parsed_b.prepare()
+        check("★ 并发 B 的解析前跳过仍生效（只剩 B2）", len(parsed_b.actions) == 1,
+              f"actions={len(parsed_b.actions)}")
+        SlowTag.release.set()
+        actions_a = await asyncio.wait_for(task_a, timeout=2)
+        check("A 请求解析正常完成", len(actions_a) == 1, f"actions={len(actions_a)}")
+    finally:
+        SlowTag.started = SlowTag.release = None
+        plugin.patches.uninstall_all()
+
+
 async def main():
     print("=" * 66)
     print("KiraAI 3.5.3 output_parser / Session 兼容回归")
@@ -395,6 +445,7 @@ async def main():
     await case_rewritten_text()
     await case_superset_not_swallowed()
     await case_failed_result_not_dropped()
+    await case_concurrent_parse_inflight()
     print("\n" + "=" * 66)
     print(f"通过 {len(PASS)}  失败 {len(FAIL)}")
     if FAIL:
