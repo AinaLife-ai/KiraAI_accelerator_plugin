@@ -13,13 +13,15 @@
 对象（不再是字符串）传给 delivery。
 
 本套件钉死：
-  A. 框架把 `Session` 对象传给 delivery 时，抢发对账仍命中（不重复发送）；
+  A. 框架把 `Session` 对象传给 delivery 时，抢发对账仍命中（不重复发送），
+     `**kwargs` 包装入口也不会误判 bot；
   B. 已抢发段的 tag handler 在框架那遍**不会执行第二次**（出图/TTS/自定义标签安全）；
   C. 被跳过的节点仍保留在 `serialize()` 里，且预先带上正确的 `message_id`
      （模型历史完整、ID 不错位）；
   D. 内容去重块在 `serialize()` 里是 `message_id=""` 占位、且不会被发送；
   E. 抢发自己的解析走 `output_parser`（不再调用 deprecated 的 `parse_xml`）；
-  F. 3.5.3 的严格 `send_message_chain(session, chain)` 签名下不传 `bot`。
+  F. 下游改写文本（已发段前插入新块）时只跳过已发块、ID 仍对位；
+  G. 新内容包含已发短文本（超集）不被误吞；抢发返回 `ok=False` 交回框架重发（不丢内容）。
 
 Run: python3 tests/test_output_parser_353.py
 """
@@ -312,6 +314,76 @@ async def case_rewritten_text():
         plugin.patches.uninstall_all()
 
 
+async def case_superset_not_swallowed():
+    print("\n[F] 新内容包含已发文本（超集）不能被当重复吞掉")
+    ts = TagSet()
+    ts.register(TextTag)
+    plugin, adapter, delivery, _parser = make_plugin(ts)
+    try:
+        event = Ev()
+        sctx = main_mod.SendCtx(SID, event, ts)
+        seg = "<msg><text>B</text></msg>"
+        full = seg + "<msg/>" + "<msg><text>A B</text></msg>"
+        ok = await plugin._emit_segment(seg, sctx)
+        check("首段 B 抢发成功", bool(ok) and adapter.sent == ["B"], str(adapter.sent))
+        # 直接对账：链 "A B" 是已发 "B" 的超集 ⇒ 不能命中
+        hit = plugin._consume_early_match(SID, MessageChain([Text("A B")]))
+        check("★ 超集链 A B 不命中已发 B（不误吃新内容）", hit is None, repr(hit))
+        await record_response(plugin, event, full)
+        parsed = XMLOutputParser().parse(full, ts)
+        await parsed.prepare()
+        for action in parsed.actions:
+            res = await delivery.send_message_chain(Session.from_sid(SID), action)
+            parsed.attach_message_id(action, res)
+        raw = parsed.serialize()
+        ids = [x for x in re.findall(r'<msg[^>]*message_id="([^"]*)"', raw) if x]
+        check("★ 新内容 A B 真的发出且拿到 M2",
+              adapter.sent == ["B", "A B"], str(adapter.sent))
+        check("★ 非空 message_id = [M1, M2]", ids == ["M1", "M2"], str(ids))
+    finally:
+        plugin.patches.uninstall_all()
+
+
+async def case_failed_result_not_dropped():
+    print("\n[G] 抢发返回 ok=False：不能当已发吞掉，必须交回框架重发")
+    ts = TagSet()
+    ts.register(TextTag)
+    plugin, adapter, delivery, _parser = make_plugin(ts)
+    try:
+        # 模拟适配器第一次返回失败（不抛异常）
+        orig_send = adapter.send_group_message
+        state = {"failed": True}
+
+        async def flaky_send(pid, chain):
+            if state["failed"]:
+                state["failed"] = False
+                return KiraIMSentResult(message_id=None, ok=False, err="adapter failed")
+            return await orig_send(pid, chain)
+
+        adapter.send_group_message = flaky_send
+        event = Ev()
+        sctx = main_mod.SendCtx(SID, event, ts)
+        seg = "<msg><text>需要重发的段</text></msg>"
+        ok = await plugin._emit_segment(seg, sctx)
+        check("★ ok=False ⇒ emit 返回 False（没投递成功）", ok is False, repr(ok))
+        check("★ 失败段不进台账（不会被剥离）",
+              not (plugin._sent_ledger.get(plugin._ckey(SID, event.event_id)) or []))
+        await record_response(plugin, event, seg)
+        parsed = XMLOutputParser().parse(seg, ts)
+        await parsed.prepare()
+        check("★ 失败段留在 actions 里（框架会重发）", len(parsed.actions) == 1,
+              str(parsed.actions))
+        for action in parsed.actions:
+            res = await delivery.send_message_chain(Session.from_sid(SID), action)
+            parsed.attach_message_id(action, res)
+        raw = parsed.serialize()
+        ids = [x for x in re.findall(r'<msg[^>]*message_id="([^"]*)"', raw) if x]
+        check("★ 最终只投递一次且拿到框架 ID", adapter.sent == ["需要重发的段"] and ids == ["M1"],
+              f"sent={adapter.sent} ids={ids}")
+    finally:
+        plugin.patches.uninstall_all()
+
+
 async def main():
     print("=" * 66)
     print("KiraAI 3.5.3 output_parser / Session 兼容回归")
@@ -321,6 +393,8 @@ async def main():
     await case_dedupe_blocks()
     await case_parse_seg_uses_output_parser()
     await case_rewritten_text()
+    await case_superset_not_swallowed()
+    await case_failed_result_not_dropped()
     print("\n" + "=" * 66)
     print(f"通过 {len(PASS)}  失败 {len(FAIL)}")
     if FAIL:

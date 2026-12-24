@@ -1647,19 +1647,26 @@ class AcceleratorPlugin(BasePlugin):
             return None
         sent_set = set(sent_idxs)
         pre_ids = {}
+        skip_nodes = []
         early_list = list(early or [])
         result_iter = iter(early_list)
+        skipped_sent = 0
         for i in skip_indices:
             if not (0 <= i < len(msg_nodes)):
                 continue
             node = msg_nodes[i]
             if i in sent_set:
                 res = next(result_iter, None)
+                if getattr(res, "ok", True) is False:
+                    # 抢发结果明确失败（ok=False）⇒ 那段其实没发出去，
+                    # 不能跳过：交回框架正常发（否则丢内容）。
+                    continue
                 mid = getattr(res, "message_id", "") if res is not None else ""
+                skipped_sent += 1
             else:
                 mid = ""
             pre_ids[id(node)] = mid or ""
-        skip_nodes = [msg_nodes[i] for i in skip_indices if 0 <= i < len(msg_nodes)]
+            skip_nodes.append(node)
         if not skip_nodes:
             return None
         try:
@@ -1668,7 +1675,7 @@ class AcceleratorPlugin(BasePlugin):
             pass
         logger.info(
             "[accel] 解析前跳过 %d 段（已抢发）+ 去重 %d 块"
-            "（框架不会再执行它们的标签）", len(sent_idxs), len(dedupe_drop))
+            "（框架不会再执行它们的标签）", skipped_sent, len(dedupe_drop))
         return _AccelParsedOutput(base, skip_nodes, pre_ids)
 
     def _output_parser_factory(self, original):
@@ -1745,7 +1752,10 @@ class AcceleratorPlugin(BasePlugin):
                     # 生成类/结构类：身份维度天然不可比 ⇒ 种类一致即视为整段覆盖
                     pass
                 else:
-                    text_covered = (not r_text) or (norm == r_text)
+                    # ★ 链侧文字必须被**记录侧文字**完整覆盖：
+                    #   记录无文字时，链不能带出额外文字（否则会把新内容当已发吞掉）；
+                    #   记录有文字时，只允许“链 == 记录”（子集拆分交给兜底段对账处理）。
+                    text_covered = (not norm) or (norm == r_text)
                     ids_covered = (not r_ids) or (ids_hit and not rest)
                     if not (text_covered and ids_covered):
                         continue
@@ -1817,6 +1827,8 @@ class AcceleratorPlugin(BasePlugin):
         #   用于"框架拿到的链与抢发时那条链不同形"的情形（例如插件在
         #   框架那遍改写了链的顺序/粒度，或本条链是抢发之后新增的）。
         #   注意这里用的仍是链侧签名（norm/idents），只是台账换成了段原文。
+        if not norm and not idents:
+            return None                     # 无文字/无身份的链不参与段对账
         for k in list(self._sent_ledger.keys()):
             if not (isinstance(k, str) and k.startswith(prefix)):
                 continue
@@ -1825,8 +1837,12 @@ class AcceleratorPlugin(BasePlugin):
                 seg_text = norm_text_only(seg)        # 只算可见文字（媒体 id 不算文字）
                 seg_ids = seg_idents(seg)
 
-                text_hit = bool(norm) and bool(seg_text) and (
-                    norm == seg_text or norm in seg_text or seg_text in norm)
+                # ★ 必须是**子集**方向：链的文字得被已发段的文字包含
+                #   （`norm in seg_text`），不能反过来把“已发短文本 + 新文本”
+                #   的超集链也当已发吞掉 —— 那会丢新内容。
+                #   例：已发 `B`，框架新链 `A B` ⇒ 不能命中（旧判据 `seg_text in norm`
+                #   会命中并放行原结果 ⇒ 新内容 A B 永远发不出去）。
+                text_ok = (not norm) or (bool(seg_text) and norm in seg_text)
 
                 ids_hit = False
                 rest_ids = list(seg_ids)
@@ -1848,7 +1864,8 @@ class AcceleratorPlugin(BasePlugin):
                             break
                         rest_ids.pop(_at)
 
-                if not (text_hit or ids_hit):
+                ids_ok = (not idents) or ids_hit
+                if not (text_ok and ids_ok):
                     continue
 
                 results = self._early_results.get(k) or []
@@ -2084,6 +2101,14 @@ class AcceleratorPlugin(BasePlugin):
                 if self._send_accepts_kwarg(_fn, "bot"):
                     _kw["bot"] = self._event_bot(ctx)
                 result = await _fn(ctx.sid, action, **_kw)
+                # ★ 框架的 KiraIMSentResult 用 `ok=False` 表示这次**没发出去**
+                #   （适配器返回失败，不抛异常）。不能当成已投递记账：
+                #   否则台账/解析跳过会把它从框架文本里剥掉 ⇒ 这一段永远丢失。
+                if getattr(result, "ok", True) is False:
+                    logger.warning(
+                        "[accel] 抢先发送返回失败（%s）⇒ 本段交回框架发送（不丢内容）",
+                        getattr(result, "err", "") or "adapter returned ok=False")
+                    return False
             except Exception:  # noqa: BLE001
                 logger.exception("[accel] 抢先发送失败，本段交回框架发送（不丢内容）")
                 return delivered

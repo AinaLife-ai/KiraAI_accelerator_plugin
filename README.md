@@ -446,8 +446,14 @@ A：把你的图（webp/jpg/png）丢进 `wallpapers/` 目录，面板里就会�
   `OpenAILLMClientBase`（旧框架退回 `OpenAICompatibleLLMClient`）；Responses 协议按
   顶层 `reasoning_effort` 注入（框架转成 `reasoning.effort`），不再把 chat.completions
   的 `extra_body` 写法塞给 Responses API。
-- 测试：新增 `tests/test_output_parser_353.py`（Session 对象对账、tag 只执行一次、
-  完整序列化与 message_id 对齐、内容去重占位、output_parser 自解析、严格签名不传 bot）；
+- **全量审计补充（无内容丢失）**：
+  - 收紧抢发对账的文本匹配为**子集方向**：新链是已发短文本的“超集”（如已发 `B`、
+    新链 `A B`）不再被误判成重复吞掉（链签名对账与段台账对账两处都改）；
+  - 抢发结果 `ok=False`（适配器返回失败但不抛异常）不再当成已投递记账/跳过：
+    `_emit_segment` 返回 `False` 并交回框架重发，`output_parser` 也不跳过失败节点；
+- 测试：新增 `tests/test_output_parser_353.py`（27 项：Session 对象对账、`**kwargs`
+  入口不误传 bot、tag 只执行一次、完整序列化与 message_id 对齐、内容去重占位、
+  output_parser 自解析、改写文本/前置插入块、超集不误吞、ok=False 重发）；
   全套自检在 **3.5.3 / 3.5.2 / 3.5.0 / 3.4.2** 上均通过（<3.5.3 自动跳过新解析器专属断言）。
 
 ### 1.2.0（KiraAI v3.5.2）
