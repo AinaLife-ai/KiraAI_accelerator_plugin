@@ -19,8 +19,8 @@ import time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-os.makedirs("/tmp/itest/data", exist_ok=True)
-os.chdir("/tmp/itest")
+os.makedirs(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest") + "/data", exist_ok=True)
+os.chdir(os.environ.get("ACCEL_TEST_TMP", "/tmp/itest"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # tests/ 自身
 import _env  # noqa: E402
 

@@ -58,6 +58,36 @@ PLUGIN_ID = "kira_accelerator"
 _ACTIVE_RESP: contextvars.ContextVar = contextvars.ContextVar(
     "kira_accelerator_active_response", default=None)
 
+#: "我们自己的解析正在进行"的标记：按**任务**计数（不是实例变量 / ContextVar）。
+#: 为什么不用实例变量：并发请求 A 抢发解析时（tag handler 可能 await 出图/TTS）
+#: 若 B 的框架解析看到同一个计数 ⇒ B 会跳过解析前剥离 ⇒ 已抢发段被重复执行。
+#: 为什么不用 ContextVar：tag handler 里 create_task 出的后台任务会继承 1 且
+#: 永不归零 ⇒ 该任务之后的框架解析永远绕过剥离。按 current_task 身份计数既
+#: 隔离并发请求，又不会被后台子任务继承。
+_PARSE_INFLIGHT: dict[int, int] = {}
+
+def _parse_task_key() -> int:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return id(task) if task is not None else 0
+
+def _parse_inflight_enter() -> int:
+    key = _parse_task_key()
+    _PARSE_INFLIGHT[key] = _PARSE_INFLIGHT.get(key, 0) + 1
+    return key
+
+def _parse_inflight_exit(key: int) -> None:
+    left = _PARSE_INFLIGHT.get(key, 0) - 1
+    if left > 0:
+        _PARSE_INFLIGHT[key] = left
+    else:
+        _PARSE_INFLIGHT.pop(key, None)
+
+def _parse_inflight_active() -> bool:
+    return _PARSE_INFLIGHT.get(_parse_task_key(), 0) > 0
+
 #: "上次发送时刻"这张表最多记多少个会话（超出整体清空，防长期运行内存累积）
 MAX_PACING_SIDS = 512
 
@@ -69,6 +99,81 @@ class _SentIdPlaceholder:
 
     def __init__(self, message_id=''):
         self.message_id = message_id
+
+
+class _AccelParsedOutput:
+    """3.5.3+ `ParsedOutput` 协议的适配实现：**保留整棵树**，跳过已处理节点。
+
+    为什么不能只把文本剥短再交给框架的 `XMLParsedOutput`（旧 `parse_xml` 做法）：
+      · 3.5.3 的 `execute.py` 用 `parsed.actions` 发送、`parsed.serialize()` 写回
+        模型历史；若把已抢发段从文本里剥掉，`serialize()` 里就**没有**这些 `<msg>`
+        节点 ⇒ 模型看不到自己刚说过的话、也拿不到它们的 message_id（历史残缺）；
+      · 只跳过 `prepare()` 里的 tag handler ⇒ 出图/TTS/自定义标签不会执行第二次，
+        但节点仍留在树里，`message_id` 由我们预先写好（与旧 `add_message_ids`
+        的 `early + rest + 占位` 结果形状一致）。
+    """
+
+    __slots__ = ("_base", "_raw_text", "_root", "_tag_set", "_skip_ids", "_pre_ids",
+                 "_nodes", "_started", "actions")
+
+    def __init__(self, base, skip_nodes, pre_ids):
+        self._base = base
+        self._raw_text = getattr(base, "_raw_text", "")
+        self._root = base._root
+        self._tag_set = base._tag_set
+        self._skip_ids = {id(n) for n in skip_nodes}
+        self._pre_ids = dict(pre_ids)
+        self._nodes = {}
+        self._started = False
+        self.actions = []
+
+    async def prepare(self) -> None:
+        if self._started:
+            raise RuntimeError("Output preparation already started")
+        self._started = True
+        from core.chat.message_elements import BaseMessageElement
+        from core.chat.message_utils import MessageChain
+        from core.tag import RootTagAction
+
+        actions = []
+        for element in self._root:
+            if element.tag == "msg":
+                if id(element) in self._skip_ids:
+                    element.set("message_id", self._pre_ids.get(id(element), "") or "")
+                    continue
+                elements = []
+                for child in element:
+                    tag = self._tag_set.get(child.tag)
+                    if tag is None:
+                        continue
+                    result = await tag.handle(
+                        (child.text or "").strip(), **child.attrib
+                    )
+                    if isinstance(result, BaseMessageElement):
+                        elements.append(result)
+                    elif isinstance(result, list):
+                        elements.extend(result)
+                if elements:
+                    chain = MessageChain(elements)
+                    self._nodes[chain] = element
+                    actions.append(chain)
+            else:
+                tag = self._tag_set.get(element.tag)
+                if tag is not None and tag.parent is None:
+                    actions.append(
+                        RootTagAction(
+                            tag, (element.text or "").strip(), dict(element.attrib)
+                        )
+                    )
+        self.actions = actions
+
+    def attach_message_id(self, action, result) -> None:
+        node = self._nodes.get(action)
+        if node is not None:
+            node.set("message_id", result.message_id or "")
+
+    def serialize(self) -> str:
+        return self._base.serialize()
 
 
 #: 段内是否有**除 `<msg>` 以外**的标签（含自闭合、带属性、带命名空间）。
@@ -127,6 +232,26 @@ def _make_id_placeholder(message_results):
 #   ⚠️ 不能用 None：`_consume_early_match` 命中时也可能返回 None，
 #   而"命中 None"意味着"这条链不用再发" —— 两者混淆会造成重复发送。
 _DELIVERY_MISS = object()
+
+#: 抢发对账：文本/身份命中，但链上元素种类是已发记录的**超集**（如已发文字段，
+#: 新链又多了 `<json>`）⇒ 绝不能当重复吞掉（会丢新增元素）；也不能回退段台账
+#: 再次命中（段台账拿不到元素种类）。返回这个哨兵让 _consume_early_match 直接放行。
+_CONSUME_BLOCKED = object()
+
+def _kinds_subset(kinds, record_kinds) -> bool:
+    """链侧元素种类（多重集）是否被已发记录覆盖。"""
+    try:
+        counts = {}
+        for k in record_kinds or []:
+            counts[k] = counts.get(k, 0) + 1
+        for k in kinds or []:
+            n = counts.get(k, 0)
+            if n <= 0:
+                return False
+            counts[k] = n - 1
+        return True
+    except Exception:  # noqa: BLE001
+        return True
 
 
 class SendCtx:
@@ -318,7 +443,6 @@ class AcceleratorPlugin(BasePlugin):
         #   两层都留了兜底：链级对账（v1.0.85）仍在，剥离失败只告警、不改变发送。
         #: 本轮响应文本 -> (抢发结果列表, 被去重删掉的 <msg> 位置)
         self._strip_ctx: dict[str, tuple] = {}
-        self._accel_parse_inflight: int = 0       # 我们自己调 parse_xml 时的标记
         # （`_ledger_consumed` 已删除：它编码的是"已消费 ⇒ 跳过剥离"这个
         #   错误设计，而它正是"还是经常重复发送"的根因 ——
         #   每一次 send_xml_messages 对应多步 loop 的一步，台账按步消费即可，
@@ -1137,6 +1261,29 @@ class AcceleratorPlugin(BasePlugin):
         return actions
 
     @staticmethod
+    def _sid_key(session):
+        """把 `Session` / sid 字符串统一成路由 sid 字符串。
+
+        3.5.3 起 `MessageDeliveryService.send_message_chain` 接受 `Session` 对象
+        （`core/workflow/src/im/stages/execute.py` 直接把 `Session` 交给 router），
+        而插件所有台账/对账都按 sid 字符串分键。没有这一步：
+          · `_consume_early_match` 里 `sid + "\\x00"` 抛 TypeError（被吞掉 ⇒ 放行原发送）
+          · `_last_seg_ts` 以 `Session` 为键（dataclass 不可哈希 ⇒ TypeError）
+        ⇒ 3.5.3 上抢发对账与交接节奏全部失效、已抢发段被重复发送。
+        """
+        if isinstance(session, str):
+            return session
+        if session is None:
+            return None
+        sid = getattr(session, "sid", None)
+        if isinstance(sid, str):
+            return sid
+        try:
+            return str(session)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
     def _ckey(sid, event_id):
         """(会话, 轮次) **复合键** —— 抢发台账 / 响应缓存 / 活动时间都用它。
 
@@ -1184,6 +1331,57 @@ class AcceleratorPlugin(BasePlugin):
             pass
         return ok
 
+    @classmethod
+    def _unwrap_for_signature(cls, fn):
+        """顺着 `__wrapped__` / `MARK_ORIGINAL` 找到最内层的真实函数。
+
+        第三方包装器常用 `**kwargs` 转发（`functools.wraps` 会带上 `__wrapped__`）；
+        只看最外层会把“接受任意参数”误判成“底层接受 bot”。
+        """
+        cur = fn
+        seen = set()
+        for _ in range(10):
+            if cur is None or id(cur) in seen:
+                break
+            seen.add(id(cur))
+            nxt = getattr(cur, "__wrapped__", None)
+            if nxt is None:
+                nxt = getattr(cur, "__kira_accel_original__", None)
+            if nxt is None or nxt is cur:
+                break
+            cur = nxt
+        return cur
+
+    def _send_accepts_kwarg(self, fn, name: str) -> bool:
+        """发送入口**以及底层 delivery** 是否都接受某关键字。
+
+        为什么不能只看入口（3.5.3 的兼容加固）：`PluginContext.send_message_chain`
+        与第三方插件的包装器可能带 `**kwargs`，而 3.5.3 的
+        `MessageDeliveryService.send_message_chain` 已经删掉 `bot` / `memory_message`
+        ⇒ 只看入口会误判成“接受”，把旧参数透传进去 ⇒ TypeError。
+        底层不接受时宁可不传（3.5.3 的 bot 身份由 adapter capability 自己读取）。
+        """
+        if not self._accepts_kwarg(self._unwrap_for_signature(fn), name):
+            return False
+        try:
+            delivery = getattr(self.ctx, "message_delivery", None)
+            target = getattr(delivery, "send_message_chain", None)
+            if target is not None:
+                base_fn = getattr(fn, "__func__", fn)
+                base_target = getattr(target, "__func__", target)
+                if base_fn is not base_target and not self._accepts_kwarg(
+                        self._unwrap_for_signature(target), name):
+                    return False
+                # 实例级包装器可能没有 __wrapped__（只是 **kwargs 转发）⇒
+                # 再看类上的实现（我们的类级包装会解到原实现，3.5.3 原实现没有 bot）。
+                cls_target = getattr(type(delivery), "send_message_chain", None)
+                if cls_target is not None and not self._accepts_kwarg(
+                        self._unwrap_for_signature(cls_target), name):
+                    return False
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
     @staticmethod
     def _event_bot(ctx):
         """本轮事件上的 bot 身份（rc2 起框架用它记录出站历史）；拿不到返回 None。"""
@@ -1192,23 +1390,55 @@ class AcceleratorPlugin(BasePlugin):
         except Exception:  # noqa: BLE001
             return None
 
+    def _output_parser(self):
+        """取本次请求使用的框架输出解析器（3.5.3+）；拿不到返回 None。
+
+        3.5.3 把 XML 解析从 `MessageDeliveryService.parse_xml` 迁到
+        `IMWorkflowContext.output_parser`（默认 `XMLOutputParser`），
+        `execute.py` 直接调用 `services.output_parser.parse(text, tag_set)`。
+        抢发自己的解析也应走同一个解析器（尊重其它插件可能替换的实现）。
+        """
+        try:
+            mp = getattr(self.ctx, "message_processor", None)
+            wf = getattr(mp, "im_workflow", None) if mp is not None else None
+            wctx = getattr(wf, "ctx", None) if wf is not None else None
+            parser = getattr(wctx, "output_parser", None) if wctx is not None else None
+            if parser is not None and callable(getattr(parser, "parse", None)):
+                return parser
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
     async def _parse_seg_actions(self, seg, tag_set, mp):
         """把一段 XML 解析成动作列表（双世代）。
 
         3.0 起 `MessageProcessor._parse_xml_msg` 已删，解析迁到
         `MessageDeliveryService.parse_xml`（静态异步方法，ctx.message_delivery 可达）；
+        3.5.3 起进一步迁到 `output_parser.parse` + `parsed.prepare()`。
         2.x 用 `mp._parse_xml_msg`。逐级探测，不绑版本号。
         """
+        # ★ 3.5.3：优先用框架本轮的 output_parser（`IMWorkflowContext.output_parser`）。
+        #   `delivery.parse_xml` 在 3.5.3 已标 deprecated（仅兼容壳），新路径才是
+        #   框架真正调用的那个入口；同时避免每段抢发刷 DeprecationWarning。
+        parser = self._output_parser()
+        if parser is not None:
+            _tok = _parse_inflight_enter()
+            try:
+                parsed = parser.parse(seg, tag_set)
+                await parsed.prepare()
+                return list(getattr(parsed, "actions", None) or [])
+            finally:
+                _parse_inflight_exit(_tok)
         delivery = getattr(self.ctx, "message_delivery", None)
         parse = getattr(delivery, "parse_xml", None) if delivery is not None else None
         if parse is not None:
             # ★ v1.0.86：标记"这是我们自己为了抢发而解析"，让包装过的 parse_xml
             #   不要对我们自己的段做"解析前剥离"（否则会剥掉刚要发的内容）。
-            self._accel_parse_inflight = getattr(self, "_accel_parse_inflight", 0) + 1
+            _tok = _parse_inflight_enter()
             try:
                 return await parse(seg, tag_set)
             finally:
-                self._accel_parse_inflight = max(0, getattr(self, "_accel_parse_inflight", 1) - 1)
+                _parse_inflight_exit(_tok)
         return await mp._parse_xml_msg(seg, tag_set)
 
     @on.llm_response(priority=Priority.LOW)
@@ -1306,14 +1536,15 @@ class AcceleratorPlugin(BasePlugin):
         安全边界：
           · 只对"**在本轮响应文本里**"的调用生效（`_turn_for_text` 精确匹配）——
             别的插件自己解析 XML 不会被误伤；
-          · acc 自己为了抢发而解析时打了 `_accel_parse_inflight` 标记 ⇒ 直接放行；
+          · acc 自己为了抢发而解析时打了**任务级** inflight 标记 ⇒ 直接放行
+            （只放行当前任务；并发请求/后台子任务不受影响）；
           · 剥离函数复用 2.x 的 `strip_early_sent_smart`（按内容剥离，抗改写）；
           · 任何异常都只告警并按**原文本**解析（宁可多生成一次，也不改变发送语义）。
         """
         async def parse_xml(xml_data=None, tag_set=None, *args, **kwargs):
             if getattr(self, "_terminated", False):
                 return await original(xml_data, tag_set, *args, **kwargs)
-            if getattr(self, "_accel_parse_inflight", 0):
+            if _parse_inflight_active():
                 return await original(xml_data, tag_set, *args, **kwargs)
             try:
                 key, segs, early = self._turn_for_text(xml_data)
@@ -1373,7 +1604,13 @@ class AcceleratorPlugin(BasePlugin):
                         xml_data = stripped
             except Exception:  # noqa: BLE001
                 logger.exception("[accel] 解析前剥离失败（按原文本解析）")
-            return await original(xml_data, tag_set, *args, **kwargs)
+            # 旧接缝剥离后，标记“这是内部解析”，避免 3.5.3+ 的 output_parser
+            # 接缝对同一份（已剥短的）文本再算一遍计划。
+            _tok = _parse_inflight_enter()
+            try:
+                return await original(xml_data, tag_set, *args, **kwargs)
+            finally:
+                _parse_inflight_exit(_tok)
         return parse_xml
 
     def _ids_splice_factory(self, original):
@@ -1400,6 +1637,120 @@ class AcceleratorPlugin(BasePlugin):
             return original(xml_data, message_results, *args, **kwargs)
         return add_message_ids
 
+    # ══════════════════════════════════════════════════════════
+    # KiraAI 3.5.3+：输出解析器接缝（XMLOutputParser / ParsedOutput）
+    # ══════════════════════════════════════════════════════════
+    def _output_parser_plan(self, base, text):
+        """为 3.5.3+ 的 `XMLOutputParser.parse` 计算“跳过哪些 <msg> 节点”。
+
+        与旧 `parse_xml` 剥离同一判据（复用 `strip_by_content_plan`），但**不剥文本**：
+          · 已抢发块 / 内容去重块：在 `prepare()` 里跳过（不执行 tag handler ⇒
+            不会重复生成/重复副作用）；
+          · 原节点保留在树上，预先写入 `message_id`（抢发结果 / 去重块为空串），
+            `serialize()` 后与旧 `add_message_ids` 的结果形状一致（模型历史完整）。
+        """
+        if not isinstance(text, str) or not text.strip():
+            return None
+        key, segs, early = self._turn_for_text(text)
+        if not key or not segs:
+            return None
+        from .early_sent import (
+            drop_duplicate_blocks,
+            dropped_positions,
+            locate_blocks,
+            strip_by_content_plan,
+        )
+        try:
+            plan = strip_by_content_plan(text, segs)
+        except Exception:  # noqa: BLE001
+            logger.exception("[accel] output_parser 剥离计划失败（按原文本解析）")
+            return None
+        if plan is None:
+            return None
+        stripped, sent_idxs, drop_idxs = plan
+        blocks = locate_blocks(text)
+        root = getattr(base, "_root", None)
+        if root is None or not blocks:
+            return None
+        msg_nodes = [el for el in root if el.tag == "msg"]
+        if len(msg_nodes) != len(blocks):
+            logger.warning(
+                "[accel] output_parser 节点数与文本块数不一致（%d vs %d），保守不跳过",
+                len(msg_nodes), len(blocks))
+            return None
+
+        dedupe_drop = []
+        if getattr(self, "dedupe_blocks", True):
+            try:
+                _deduped, dropped = drop_duplicate_blocks(stripped, segs)
+                if dropped:
+                    positions = dropped_positions(stripped, dropped)
+                    drop_set = set(drop_idxs)
+                    kept = [i for i in range(len(blocks)) if i not in drop_set]
+                    if (len(positions) == len(dropped) and kept
+                            and all(0 <= p < len(kept) for p in positions)):
+                        dedupe_drop = [kept[p] for p in positions]
+                    else:
+                        logger.warning(
+                            "[accel] output_parser 内容去重位置映射不完整（%d/%d），本次不去重",
+                            len(positions), len(dropped))
+            except Exception:  # noqa: BLE001
+                logger.exception("[accel] output_parser 内容去重失败（忽略）")
+
+        skip_indices = sorted(set(drop_idxs) | set(dedupe_drop))
+        if not skip_indices:
+            return None
+        sent_set = set(sent_idxs)
+        pre_ids = {}
+        skip_nodes = []
+        early_list = list(early or [])
+        result_iter = iter(early_list)
+        skipped_sent = 0
+        for i in skip_indices:
+            if not (0 <= i < len(msg_nodes)):
+                continue
+            node = msg_nodes[i]
+            if i in sent_set:
+                res = next(result_iter, None)
+                if getattr(res, "ok", True) is False:
+                    # 抢发结果明确失败（ok=False）⇒ 那段其实没发出去，
+                    # 不能跳过：交回框架正常发（否则丢内容）。
+                    continue
+                mid = getattr(res, "message_id", "") if res is not None else ""
+                skipped_sent += 1
+            else:
+                mid = ""
+            pre_ids[id(node)] = mid or ""
+            skip_nodes.append(node)
+        if not skip_nodes:
+            return None
+        try:
+            self._stats["preparse_strip"] = self._stats.get("preparse_strip", 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info(
+            "[accel] 解析前跳过 %d 段（已抢发）+ 去重 %d 块"
+            "（框架不会再执行它们的标签）", skipped_sent, len(dedupe_drop))
+        return _AccelParsedOutput(base, skip_nodes, pre_ids)
+
+    def _output_parser_factory(self, original):
+        """包 `XMLOutputParser.parse`（3.5.3+ 的新解析入口）。"""
+        def parse(parser_self, *args, **kwargs):
+            if getattr(self, "_terminated", False):
+                return original(parser_self, *args, **kwargs)
+            if _parse_inflight_active():
+                return original(parser_self, *args, **kwargs)
+            base = original(parser_self, *args, **kwargs)
+            try:
+                text = args[0] if args else kwargs.get("text")
+                parsed = self._output_parser_plan(base, text)
+                if parsed is not None:
+                    return parsed
+            except Exception:  # noqa: BLE001
+                logger.exception("[accel] 解析前跳过（output_parser）失败（按原文本解析）")
+            return base
+        return parse
+
     def _consume_chain_record(self, prefix, norm, idents, kinds):
         """按「抢发时那条链自己的签名」对账 —— 3.0 的**首选**判据（v1.0.85）。
 
@@ -1420,6 +1771,7 @@ class AcceleratorPlugin(BasePlugin):
         """
         from .early_sent import ident_match
 
+        blocked = False
         for key in list(self._chain_records.keys()):
             if not (isinstance(key, str) and key.startswith(prefix)):
                 continue
@@ -1456,7 +1808,16 @@ class AcceleratorPlugin(BasePlugin):
                     # 生成类/结构类：身份维度天然不可比 ⇒ 种类一致即视为整段覆盖
                     pass
                 else:
-                    text_covered = (not r_text) or (norm == r_text)
+                    # ★ 链侧元素种类不能是记录的超集（如已发文字段、新链多了 Json）：
+                    #   否则会把新增元素当重复吞掉。段台账兜底拿不到种类信息 ⇒ 标记
+                    #   blocked；若后面没有更匹配的记录，调用方放行整个链。
+                    if not _kinds_subset(kinds, r_kinds):
+                        blocked = True
+                        continue
+                    # ★ 链侧文字必须被**记录侧文字**完整覆盖：
+                    #   记录无文字时，链不能带出额外文字（否则会把新内容当已发吞掉）；
+                    #   记录有文字时，只允许“链 == 记录”（子集拆分交给兜底段对账处理）。
+                    text_covered = (not norm) or (norm == r_text)
                     ids_covered = (not r_ids) or (ids_hit and not rest)
                     if not (text_covered and ids_covered):
                         continue
@@ -1466,10 +1827,12 @@ class AcceleratorPlugin(BasePlugin):
                     self._chain_records.pop(key, None)
                 result = rec.get("result")
                 if getattr(result, "ok", True) is False:
-                    # 销账但放行：那一段其实**没投递成功**，框架这次发的正是它
-                    return None
+                    # 销账但放行：那一段其实**没投递成功**，框架这次发的正是它。
+                    # 返回哨兵阻止回退到段台账（否则段台账会再返回失败结果，
+                    # 发送层当成已发吞掉，内容丢失）。
+                    return _CONSUME_BLOCKED
                 return result
-        return None
+        return _CONSUME_BLOCKED if blocked else None
 
     def _consume_early_match(self, sid, chain):
         """3.0 按链对账：该链若与某已抢发段内容一致，消费台账并还回当时的结果。
@@ -1504,6 +1867,12 @@ class AcceleratorPlugin(BasePlugin):
         from .early_sent import (chain_signature, elem_ident, ident_match,
                                  norm_text_only, seg_idents)
 
+        # ★ 3.5.3：框架把 Session 对象（而不是字符串）传给 send_message_chain；
+        #   统一取出 sid 字符串，否则 `sid + "\x00"` 会 TypeError ⇒ 对账静默失效
+        #   ⇒ 已抢发段被框架重发（实测 3.5.3 每条抢发段都重复）。
+        sid = self._sid_key(sid)
+        if not sid:
+            return None
         # ★★★ v1.0.85：链侧签名与**抢发时**记下的签名同源（同一个 `chain_signature`）
         norm, idents, kinds = chain_signature(chain)
         if not norm and not idents and not kinds:
@@ -1513,6 +1882,8 @@ class AcceleratorPlugin(BasePlugin):
         # ① 首选：按"抢发时那条链自己的签名"对账（元素侧，无解析期差异）
         try:
             hit = self._consume_chain_record(prefix, norm, idents, kinds)
+            if hit is _CONSUME_BLOCKED:
+                return None                 # 元素种类超集：绝不回退段台账误吞
             if hit is not None:
                 return hit
         except Exception:  # noqa: BLE001
@@ -1522,6 +1893,8 @@ class AcceleratorPlugin(BasePlugin):
         #   用于"框架拿到的链与抢发时那条链不同形"的情形（例如插件在
         #   框架那遍改写了链的顺序/粒度，或本条链是抢发之后新增的）。
         #   注意这里用的仍是链侧签名（norm/idents），只是台账换成了段原文。
+        if not norm and not idents:
+            return None                     # 无文字/无身份的链不参与段对账
         for k in list(self._sent_ledger.keys()):
             if not (isinstance(k, str) and k.startswith(prefix)):
                 continue
@@ -1530,8 +1903,12 @@ class AcceleratorPlugin(BasePlugin):
                 seg_text = norm_text_only(seg)        # 只算可见文字（媒体 id 不算文字）
                 seg_ids = seg_idents(seg)
 
-                text_hit = bool(norm) and bool(seg_text) and (
-                    norm == seg_text or norm in seg_text or seg_text in norm)
+                # ★ 必须是**子集**方向：链的文字得被已发段的文字包含
+                #   （`norm in seg_text`），不能反过来把“已发短文本 + 新文本”
+                #   的超集链也当已发吞掉 —— 那会丢新内容。
+                #   例：已发 `B`，框架新链 `A B` ⇒ 不能命中（旧判据 `seg_text in norm`
+                #   会命中并放行原结果 ⇒ 新内容 A B 永远发不出去）。
+                text_ok = (not norm) or (bool(seg_text) and norm in seg_text)
 
                 ids_hit = False
                 rest_ids = list(seg_ids)
@@ -1553,7 +1930,8 @@ class AcceleratorPlugin(BasePlugin):
                             break
                         rest_ids.pop(_at)
 
-                if not (text_hit or ids_hit):
+                ids_ok = (not idents) or ids_hit
+                if not (text_ok and ids_ok):
                     continue
 
                 results = self._early_results.get(k) or []
@@ -1781,9 +2159,22 @@ class AcceleratorPlugin(BasePlugin):
                 #      发送有副作用，重试等于重发。
                 _fn = _ctx_send if callable(_ctx_send) else mp.send_message_chain
                 _kw = {}
-                if self._accepts_kwarg(_fn, "bot"):
+                # ★ 3.5.3 起 `send_message_chain` 取消了 `bot` / `memory_message`
+                #   参数（出站历史身份改由 adapter capability 的 `bot` 读取）。
+                #   除了看入口签名，**还要看底层 delivery**：某些第三方包装器
+                #   用 `**kwargs` 转发，入口探测会误判成“接受 bot”，结果把
+                #   已被删除的参数透传给 3.5.3 delivery ⇒ TypeError（抢发失败）。
+                if self._send_accepts_kwarg(_fn, "bot"):
                     _kw["bot"] = self._event_bot(ctx)
                 result = await _fn(ctx.sid, action, **_kw)
+                # ★ 框架的 KiraIMSentResult 用 `ok=False` 表示这次**没发出去**
+                #   （适配器返回失败，不抛异常）。不能当成已投递记账：
+                #   否则台账/解析跳过会把它从框架文本里剥掉 ⇒ 这一段永远丢失。
+                if getattr(result, "ok", True) is False:
+                    logger.warning(
+                        "[accel] 抢先发送返回失败（%s）⇒ 本段交回框架发送（不丢内容）",
+                        getattr(result, "err", "") or "adapter returned ok=False")
+                    return False
             except Exception:  # noqa: BLE001
                 logger.exception("[accel] 抢先发送失败，本段交回框架发送（不丢内容）")
                 return delivered
@@ -1981,7 +2372,17 @@ class AcceleratorPlugin(BasePlugin):
         try:
             _cls = openai_compatible_client()
             if _cls is not None:
-                targets.append((_cls, "_build_request_kwargs", "openai"))
+                # ★ 3.5.3：OpenAI 系新增共同基类 `OpenAILLMClientBase`
+                #   （OpenAICompatibleLLMClient / OpenAICompatibleResponsesClient /
+                #    ChatGPTLLMClient / OpenAILLMModelClient 都继承它）。
+                #   挂在基类上才能覆盖 3.5.3 新增的 Responses / ChatGPT 提供商；
+                #   旧框架没有这个基类 ⇒ 退回原来的 OpenAICompatibleLLMClient。
+                try:
+                    from core.provider.openai_compatible import OpenAILLMClientBase
+                    _target_cls = OpenAILLMClientBase
+                except Exception:  # noqa: BLE001
+                    _target_cls = _cls
+                targets.append((_target_cls, "_build_request_kwargs", "openai"))
             else:
                 logger.warning("[accel] 未找到 OpenAI 兼容客户端，跳过该注入点")
         except Exception:  # noqa: BLE001
@@ -2033,6 +2434,30 @@ class AcceleratorPlugin(BasePlugin):
         logger.info("[accel] 请求钩子已安装（自动思考=%s 规范空白=%s 注入点=%s）",
                     self.thinking_enabled, self.normalize_empty_content, installed)
 
+    @staticmethod
+    def _is_openai_responses_client(client: Any) -> bool:
+        """该 OpenAI 系客户端本轮是否走 Responses 协议（3.5.3+）。
+
+        Responses 的请求体字段是 `reasoning: {effort: ...}`（框架的
+        `OpenAICompatibleResponsesClient._responses_kwargs` 会把顶层的
+        `reasoning_effort` 转成它），而 OpenAI 兼容 chat.completions 走
+        `extra_body`。把 chat 那套 `extra_body.reasoning_effort` /
+        `enable_thinking` 直接塞给 Responses 会被 API 当成未知参数（400）。
+        """
+        if client is None:
+            return False
+        try:
+            proto = getattr(client, "_protocol", None)
+            if proto is not None:
+                return getattr(proto, "__name__", "") == "OpenAICompatibleResponsesClient"
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from core.provider.openai_responses import OpenAICompatibleResponsesClient
+            return isinstance(client, OpenAICompatibleResponsesClient)
+        except Exception:  # noqa: BLE001
+            return False
+
     def _apply_thinking(self, kwargs: dict, request: Any, client_kind: str,
                         client: Any = None) -> dict:
         """按本轮判定，把思考参数合并进请求体（位置由 apply_thinking_params 决定）。"""
@@ -2042,7 +2467,14 @@ class AcceleratorPlugin(BasePlugin):
         if decision is None:
             return kwargs
 
-        style = resolve_style(self.thinking_style, client_kind)
+        # ★ 3.5.3：OpenAI Responses 协议单独按 `reasoning_effort` 顶层字段注入
+        #   （框架会转成 `reasoning: {effort}`）；不能套 chat.completions 的
+        #   `extra_body` 写法（否则未知字段 400）。
+        if client_kind == "openai" and self._is_openai_responses_client(client):
+            client_kind = "openai_responses"
+            style = "reasoning_effort"
+        else:
+            style = resolve_style(self.thinking_style, client_kind)
         if decision.enabled:
             params = build_thinking_extra_body(style, decision.effort)
             # ★ 首次真正注入时打一条日志：让"到底发了什么参数、走哪个风格"
@@ -2056,7 +2488,8 @@ class AcceleratorPlugin(BasePlugin):
                 self._thinking_logged.add(key)
                 logger.info("[accel] 思考参数已注入（provider 类型=%s ⇒ %s 位置，"
                             "风格=%s）：%s", client_kind,
-                            "extra_body" if client_kind != "deepseek" else "混合",
+                            "顶层" if client_kind in ("deepseek", "openai_responses")
+                            else "extra_body",
                             style, params)
             if self.thinking_follow_provider:
                 # 开关打开：只负责"开"，强度完全提供商配的那个值
@@ -2670,15 +3103,22 @@ class AcceleratorPlugin(BasePlugin):
         """
         if getattr(self, "_terminated", False):
             return _DELIVERY_MISS
-        _session_key = session if isinstance(session, str) else getattr(session, "sid", None)
+        _session_key = self._sid_key(session)
         _inflight = getattr(self, "_early_inflight_sids", {}).get(
             str(_session_key or "-"), 0)
         if not _inflight:
             try:
-                hit = self._consume_early_match(session, chain)
+                hit = self._consume_early_match(_session_key, chain)
                 if hit is not None:
-                    self._stats["strip_calls"] = self._stats.get("strip_calls", 0) + 1
-                    return hit
+                    if getattr(hit, "ok", True) is False:
+                        # 过期/异常路径留下的失败结果：绝不能当"已投递"返回，
+                        # 否则框架发送层直接把这段吞掉（内容丢失）。
+                        logger.warning(
+                            "[accel] 抢发对账返回了失败结果（ok=False）⇒ 放行框架重发")
+                    else:
+                        self._stats["strip_calls"] = (
+                            self._stats.get("strip_calls", 0) + 1)
+                        return hit
             except Exception:  # noqa: BLE001
                 logger.exception("[accel] 抢发对账异常（放行原发送）")
             # ★★ 交接节奏（v1.0.83）：框架的 sleep 在**每段之后**，
@@ -2691,9 +3131,9 @@ class AcceleratorPlugin(BasePlugin):
             #   所以同轮后续链到来时已经满足间隔，不会再等。
             try:
                 _lo, _hi = self._frame_delay()
-                _last = self._last_seg_ts.get(session)
+                _last = self._last_seg_ts.get(_session_key)
                 if _hi > 0 and _last is not None and (time.monotonic() - _last) < _lo:
-                    _ctx_now = SendCtx(session, None, None)
+                    _ctx_now = SendCtx(_session_key, None, None)
                     await self._pace(_ctx_now)
                     self._mark_sent(_ctx_now)
             except Exception:  # noqa: BLE001
@@ -3065,6 +3505,25 @@ class AcceleratorPlugin(BasePlugin):
                     _hh.original = staticmethod(_true_orig)   # 还原成 staticmethod 语义
                     self.patches.add(_hh)
                     logger.info("[accel] 解析层已接管（%s：已抢发段在解析前剥离）", _attr)
+
+                # ── ★★★ KiraAI 3.5.3：解析入口迁移到 XMLOutputParser ──
+                #   3.5.3 的 execute.py 不再调用 `delivery.parse_xml` / `add_message_ids`
+                #   （它们只剩 deprecated 兼容壳），改用 `services.output_parser.parse()`
+                #   + `ParsedOutput.prepare()/attach_message_id()/serialize()`。
+                #   不补这个接缝：已抢发段的标签处理器会被框架**再执行一遍**
+                #   （出图/TTS/自定义标签重复），内容去重与消息 ID 对位也会失效。
+                try:
+                    from core.workflow.src.im import output_parser as _op
+                    _parser_cls = getattr(_op, "XMLOutputParser", None)
+                except Exception:  # noqa: BLE001
+                    _parser_cls = None
+                if _parser_cls is not None and hasattr(_parser_cls, "parse"):
+                    h3 = PatchHandle("early_sent_output_parser")
+                    if install(h3, _parser_cls, "parse",
+                               self._output_parser_factory, owner_token=self) is not None:
+                        self.patches.add(h3)
+                        logger.info(
+                            "[accel] 解析层已接管（output_parser：已抢发段在解析前跳过）")
             else:
                 logger.warning("[accel] 未找到可接管的发送服务，抢发剥离未安装（可能重复发送）")
 

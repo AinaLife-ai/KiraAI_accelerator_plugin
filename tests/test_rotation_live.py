@@ -240,6 +240,13 @@ if (!H) { console.log('HOOK_MISSING'); process.exit(4); }
     await new Promise(r => setTimeout(r, 300));
   }
   clearInterval(iv);
+  // ★ 轮询到当前切换真正释放锁再采样（负载高时 300ms 采样可能全落在切换期间，
+  //   这不是产品问题；停掉定时轮换后等锁释放，同时保留"永久卡死"的判据）
+  H.stopWallpaperRotation();
+  for (let i = 0; i < 120 && H.wpBusy; i++) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  busyTrack.push(H.wpBusy);
   out.rotationSamples = seen;
   out.distinct = [...new Set(seen.filter(Boolean))];
   out.busyTrack = busyTrack;

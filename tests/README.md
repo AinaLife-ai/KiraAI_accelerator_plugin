@@ -3,8 +3,13 @@
 插件的行为约束都在这里。跑一条命令即可：
 
 ```sh
-sh run_tests.sh          # 在插件根目录执行
+sh run_tests.sh          # 在插件根目录执行（默认并行；单版本约 50s）
+ACCEL_TEST_SEQUENTIAL=1 sh run_tests.sh   # 旧的逐条串行输出
 ```
+
+> 并行版（`run_tests_fast.py`）只改变调度方式，不删减套件：仍从 `run_tests.sh`
+> 解析完整清单并检查漏引用；每个套件使用独立临时 cwd 与 `ACCEL_TEST_TMP`
+> （共享的 `/tmp/itest` 已按此环境变量隔离），逐条保留通过/失败/跳过判定。
 
 ## 两档测试
 

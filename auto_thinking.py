@@ -666,6 +666,7 @@ def _budget_for(effort: str) -> int:
 #: 客户端类型 → 默认风格（用户没显式指定时用）
 _AUTO_STYLE = {
     "openai": "compatible",        # 阿里/硅基/火山/魔搭/OpenAI 等兼容网关
+    "openai_responses": "reasoning_effort",  # 3.5.3 OpenAI Responses / ChatGPT
     "deepseek": "deepseek",        # DeepSeek：thinking + 顶层 reasoning_effort(high/max)
     "anthropic": "thinking_object",  # Anthropic：顶层 thinking
 }
@@ -806,6 +807,8 @@ def apply_thinking_params(kwargs: dict, params: dict, client_kind: str,
     for k, v in params.items():
         if client_kind == "deepseek" and k == "reasoning_effort":
             kwargs[k] = v               # ★ DeepSeek 要顶层
+        elif client_kind == "openai_responses" and k == "reasoning_effort":
+            kwargs[k] = v               # ★ OpenAI Responses：顶层，框架转成 reasoning.effort
         elif client_kind == "anthropic" and k == "thinking":
             kwargs[k] = v               # ★ Anthropic 要顶层
         else:
