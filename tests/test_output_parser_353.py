@@ -22,7 +22,8 @@
   E. 抢发自己的解析走 `output_parser`（不再调用 deprecated 的 `parse_xml`）；
   F. 下游改写文本（已发段前插入新块）时只跳过已发块、ID 仍对位；
   G. 新内容包含已发短文本（超集）不被误吞；抢发返回 `ok=False` 交回框架重发（不丢内容）；
-  H. 并发请求下，一个请求的抢发解析（tag handler 挂起）不影响另一个请求的解析前跳过。
+  H. 并发请求下，一个请求的抢发解析（tag handler 挂起）不影响另一个请求的解析前跳过；
+  I. 相同文字但新增元素种类（如 `Json`）不被当重复吞掉；失败链记录也不回退段台账误吞。
 
 Run: python3 tests/test_output_parser_353.py
 """
@@ -51,7 +52,7 @@ except Exception:  # noqa: BLE001
     print("当前 KiraAI 无 XMLOutputParser（<3.5.3）—— 本套件无适用断言，旧路径已由其它套件覆盖")
     raise SystemExit(0)
 
-from core.chat.message_elements import Text  # noqa: E402
+from core.chat.message_elements import Json, Text  # noqa: E402
 from core.chat.message_utils import KiraIMSentResult, MessageChain  # noqa: E402
 from core.chat.session import Session  # noqa: E402
 from core.provider import LLMResponse  # noqa: E402
@@ -395,6 +396,23 @@ async def case_failed_result_not_dropped():
         ids = [x for x in re.findall(r'<msg[^>]*message_id="([^"]*)"', raw) if x]
         check("★ 最终只投递一次且拿到框架 ID", adapter.sent == ["需要重发的段"] and ids == ["M1"],
               f"sent={adapter.sent} ids={ids}")
+        # 已落盘的失败链记录 + 段台账仍在：不能回退段台账把失败结果当已发
+        event2 = Ev()
+        event2.event_id = "ev-failed-record"
+        seg2 = "<msg><text>失败记录</text></msg>"
+        k2 = plugin._ckey(SID, event2.event_id)
+        failed = KiraIMSentResult(message_id=None, ok=False, err="failed")
+        plugin._sent_ledger[k2] = [seg2]
+        plugin._early_results[k2] = [failed]
+        plugin._chain_records[k2] = [{
+            "sig": main_mod._chain_signature(MessageChain([Text("失败记录")])),
+            "result": failed,
+            "volatile": False,
+        }]
+        hit_failed = plugin._consume_early_match(
+            SID, MessageChain([Text("失败记录")]))
+        check("★ 失败链记录不回退段台账（放行框架重发，不丢内容）",
+              hit_failed is None, repr(hit_failed))
     finally:
         plugin.patches.uninstall_all()
 
@@ -434,6 +452,27 @@ async def case_concurrent_parse_inflight():
         plugin.patches.uninstall_all()
 
 
+async def case_kinds_superset_not_swallowed():
+    print("\n[I] 同文字 + 新增元素（Json）：元素种类超集不能被当重复吞掉")
+    ts = TagSet()
+    ts.register(TextTag)
+    plugin, adapter, delivery, _parser = make_plugin(ts)
+    try:
+        event = Ev()
+        sctx = main_mod.SendCtx(SID, event, ts)
+        seg = "<msg><text>A</text></msg>"
+        ok = await plugin._emit_segment(seg, sctx)
+        check("首段 A 抢发成功", bool(ok) and adapter.sent == ["A"], str(adapter.sent))
+        hit = plugin._consume_early_match(
+            SID, MessageChain([Text("A"), Json({"x": 1})]))
+        check("★ 同文字 + Json 不命中（不误吞新增元素）", hit is None, repr(hit))
+        hit2 = plugin._consume_early_match(SID, MessageChain([Text("A")]))
+        check("★ 纯文字重复仍命中（反向验证）",
+              getattr(hit2, "message_id", None) == "M1", repr(hit2))
+    finally:
+        plugin.patches.uninstall_all()
+
+
 async def main():
     print("=" * 66)
     print("KiraAI 3.5.3 output_parser / Session 兼容回归")
@@ -446,6 +485,7 @@ async def main():
     await case_superset_not_swallowed()
     await case_failed_result_not_dropped()
     await case_concurrent_parse_inflight()
+    await case_kinds_superset_not_swallowed()
     print("\n" + "=" * 66)
     print(f"通过 {len(PASS)}  失败 {len(FAIL)}")
     if FAIL:

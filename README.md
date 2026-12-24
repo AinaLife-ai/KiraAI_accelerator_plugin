@@ -462,10 +462,13 @@ A：把你的图（webp/jpg/png）丢进 `wallpapers/` 目录，面板里就会�
     `_emit_segment` 返回 `False` 并交回框架重发，`output_parser` 也不跳过失败节点；
   - 解析 inflight 标记从实例变量改为**按任务计数**：并发请求的框架解析不会被
     另一请求正在进行的抢发解析误放行（后台子任务也不会继承该标记）；
-- 测试：新增 `tests/test_output_parser_353.py`（29 项：Session 对象对账、`**kwargs`
+  - 元素种类超集保护：已发文字段 + 新链多了 `Json` 等元素时不再被链签名/段台账
+    当重复吞掉（`_kinds_subset` + `_CONSUME_BLOCKED` 阻止回退段台账）；
+    失败链记录同样阻止回退段台账误返回失败结果；
+- 测试：新增 `tests/test_output_parser_353.py`（33 项：Session 对象对账、`**kwargs`
   入口不误传 bot、tag 只执行一次、完整序列化与 message_id 对齐、内容去重占位、
   output_parser 自解析、改写文本/前置插入块、超集不误吞、ok=False 重发、并发任务
-  inflight 隔离）与
+  inflight 隔离、元素种类超集保护）与
   `tests/test_core353_stream_response.py`（12 项：chunk.response 完整响应保留 /
   message_extra、缺字段补齐、无 index 完整 tool_call 不合并、旧路径回归、
   只在完整响应里给 tool_calls 的工具轮标记）；

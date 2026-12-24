@@ -233,6 +233,26 @@ def _make_id_placeholder(message_results):
 #   而"命中 None"意味着"这条链不用再发" —— 两者混淆会造成重复发送。
 _DELIVERY_MISS = object()
 
+#: 抢发对账：文本/身份命中，但链上元素种类是已发记录的**超集**（如已发文字段，
+#: 新链又多了 `<json>`）⇒ 绝不能当重复吞掉（会丢新增元素）；也不能回退段台账
+#: 再次命中（段台账拿不到元素种类）。返回这个哨兵让 _consume_early_match 直接放行。
+_CONSUME_BLOCKED = object()
+
+def _kinds_subset(kinds, record_kinds) -> bool:
+    """链侧元素种类（多重集）是否被已发记录覆盖。"""
+    try:
+        counts = {}
+        for k in record_kinds or []:
+            counts[k] = counts.get(k, 0) + 1
+        for k in kinds or []:
+            n = counts.get(k, 0)
+            if n <= 0:
+                return False
+            counts[k] = n - 1
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
 
 class SendCtx:
     """一轮请求的发送上下文（会话 / 事件 / 标签集）。
@@ -1751,6 +1771,7 @@ class AcceleratorPlugin(BasePlugin):
         """
         from .early_sent import ident_match
 
+        blocked = False
         for key in list(self._chain_records.keys()):
             if not (isinstance(key, str) and key.startswith(prefix)):
                 continue
@@ -1787,6 +1808,12 @@ class AcceleratorPlugin(BasePlugin):
                     # 生成类/结构类：身份维度天然不可比 ⇒ 种类一致即视为整段覆盖
                     pass
                 else:
+                    # ★ 链侧元素种类不能是记录的超集（如已发文字段、新链多了 Json）：
+                    #   否则会把新增元素当重复吞掉。段台账兜底拿不到种类信息 ⇒ 标记
+                    #   blocked；若后面没有更匹配的记录，调用方放行整个链。
+                    if not _kinds_subset(kinds, r_kinds):
+                        blocked = True
+                        continue
                     # ★ 链侧文字必须被**记录侧文字**完整覆盖：
                     #   记录无文字时，链不能带出额外文字（否则会把新内容当已发吞掉）；
                     #   记录有文字时，只允许“链 == 记录”（子集拆分交给兜底段对账处理）。
@@ -1800,10 +1827,12 @@ class AcceleratorPlugin(BasePlugin):
                     self._chain_records.pop(key, None)
                 result = rec.get("result")
                 if getattr(result, "ok", True) is False:
-                    # 销账但放行：那一段其实**没投递成功**，框架这次发的正是它
-                    return None
+                    # 销账但放行：那一段其实**没投递成功**，框架这次发的正是它。
+                    # 返回哨兵阻止回退到段台账（否则段台账会再返回失败结果，
+                    # 发送层当成已发吞掉，内容丢失）。
+                    return _CONSUME_BLOCKED
                 return result
-        return None
+        return _CONSUME_BLOCKED if blocked else None
 
     def _consume_early_match(self, sid, chain):
         """3.0 按链对账：该链若与某已抢发段内容一致，消费台账并还回当时的结果。
@@ -1853,6 +1882,8 @@ class AcceleratorPlugin(BasePlugin):
         # ① 首选：按"抢发时那条链自己的签名"对账（元素侧，无解析期差异）
         try:
             hit = self._consume_chain_record(prefix, norm, idents, kinds)
+            if hit is _CONSUME_BLOCKED:
+                return None                 # 元素种类超集：绝不回退段台账误吞
             if hit is not None:
                 return hit
         except Exception:  # noqa: BLE001
@@ -3079,8 +3110,15 @@ class AcceleratorPlugin(BasePlugin):
             try:
                 hit = self._consume_early_match(_session_key, chain)
                 if hit is not None:
-                    self._stats["strip_calls"] = self._stats.get("strip_calls", 0) + 1
-                    return hit
+                    if getattr(hit, "ok", True) is False:
+                        # 过期/异常路径留下的失败结果：绝不能当"已投递"返回，
+                        # 否则框架发送层直接把这段吞掉（内容丢失）。
+                        logger.warning(
+                            "[accel] 抢发对账返回了失败结果（ok=False）⇒ 放行框架重发")
+                    else:
+                        self._stats["strip_calls"] = (
+                            self._stats.get("strip_calls", 0) + 1)
+                        return hit
             except Exception:  # noqa: BLE001
                 logger.exception("[accel] 抢发对账异常（放行原发送）")
             # ★★ 交接节奏（v1.0.83）：框架的 sleep 在**每段之后**，
